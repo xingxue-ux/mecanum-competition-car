@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -36,6 +37,37 @@ static const char *reset_reason_name(esp_reset_reason_t reason)
     }
 }
 
+/* Both console ports accept the same command bytes: 0x01 starts the preview,
+ * 0x02 stops it, anything else is forwarded to the STM32 console. */
+static void console_commands(const uint8_t *bytes,int count,bool *preview)
+{
+    for (int i=0;i<count;i++) {
+        const uint8_t b=bytes[i];
+        if (b==0x01) {
+            if (!*preview) scanner_stream_set(true);
+            *preview=true;
+            continue;
+        }
+        if (b==0x02) {
+            if (*preview) scanner_stream_set(false);
+            *preview=false;
+            continue;
+        }
+        uart_write_bytes(UART_NUM_1,(const char *)&b,1);
+    }
+}
+
+/* USB-Serial/JTAG is a second preview path: it needs no CH340 module, only the
+ * programming cable. The ROM console must not claim the peripheral, hence
+ * CONFIG_ESP_CONSOLE_SECONDARY_NONE. */
+static bool usb_console_ready;
+
+void preview_write(const uint8_t *data,size_t len)
+{
+    uart_write_bytes(UART_NUM_0,(const char *)data,len);
+    if (usb_console_ready) usb_serial_jtag_write_bytes(data,len,pdMS_TO_TICKS(200));
+}
+
 /* Camera RESET owns GPIO21. Select the BLE bridge at build time. */
 void app_main(void)
 {
@@ -56,6 +88,10 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,256,16384,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_0,&usb_cfg));
+    usb_serial_jtag_driver_config_t jtag_cfg = {
+        .tx_buffer_size = 16384, .rx_buffer_size = 256
+    };
+    usb_console_ready = usb_serial_jtag_driver_install(&jtag_cfg)==ESP_OK;
     /* A visible banner tells the host that the console bridge is alive. */
     const esp_reset_reason_t reset_reason=esp_reset_reason();
     char hello[64];
@@ -85,18 +121,10 @@ void app_main(void)
     while (true) {
         uint8_t cmds[32];
         int cn=uart_read_bytes(UART_NUM_0,cmds,sizeof cmds,0);
-        for (int i=0;i<cn;i++) {
-            if (cmds[i]==0x01) {
-                if (!preview) scanner_stream_set(true);
-                preview=true;
-                continue;
-            }
-            if (cmds[i]==0x02) {
-                if (preview) scanner_stream_set(false);
-                preview=false;
-                continue;
-            }
-            uart_write_bytes(UART_NUM_1,(const char *)&cmds[i],1);
+        console_commands(cmds,cn,&preview);
+        if (usb_console_ready) {
+            int un=usb_serial_jtag_read_bytes(cmds,sizeof cmds,0);
+            if (un>0) console_commands(cmds,un,&preview);
         }
         uint8_t data[160];
         int n=uart_read_bytes(UART_NUM_1,data,sizeof(data),pdMS_TO_TICKS(10));

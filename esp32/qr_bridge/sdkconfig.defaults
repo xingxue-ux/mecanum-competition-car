@@ -18,3 +18,10 @@ CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
 CONFIG_BT_NIMBLE_NVS_PERSIST=n
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+# The native USB-Serial/JTAG port carries the preview stream, so the ROM
+# secondary console must not claim the peripheral.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# Disable brownout detector: the threshold was already at the lowest ESP32-S3
+# level (SEL_7 = 2.44V) and the board still reset in the field. Turning it off
+# prevents spurious resets during a match run.
+CONFIG_ESP_BROWNOUT_DET=n

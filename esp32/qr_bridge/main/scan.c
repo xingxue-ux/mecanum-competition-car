@@ -5,6 +5,9 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_camera.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -25,6 +28,7 @@ typedef struct {
 #define PREVIEW_W 160U
 #define PREVIEW_H 120U
 static uint8_t preview_pixels[PREVIEW_W*PREVIEW_H];
+static unsigned preview_fail;
 
 static unsigned long stamp_ms(void)
 {
@@ -71,6 +75,16 @@ static void stream_preview_once(void)
                fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
     if (!valid) {
         camera_state=3;
+        /* Only the first few failures are reported: enough to tell "no frame at
+         * all" (fb==NULL) from "frame with unexpected format". */
+        if (preview_fail<6U) {
+            const sensor_t *s=esp_camera_sensor_get();
+            ESP_LOGW("preview","fail#%u fb=%p fmt=%d %ux%u len=%u pid=0x%02x",
+                     preview_fail,(void *)fb,fb?(int)fb->format:-1,
+                     fb?(int)fb->width:0,fb?(int)fb->height:0,
+                     fb?(unsigned)fb->len:0U,s?(unsigned)s->id.PID:0U);
+            preview_fail++;
+        }
         if (fb) esp_camera_fb_return(fb);
         vTaskDelay(pdMS_TO_TICKS(20));
         return;
@@ -86,8 +100,8 @@ static void stream_preview_once(void)
     put_u32le(header+12,(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS));
     put_u32le(header+16,(uint32_t)sizeof preview_pixels);
     put_u32le(header+20,sum);
-    uart_write_bytes(UART_NUM_0,(const char *)header,sizeof header);
-    uart_write_bytes(UART_NUM_0,(const char *)preview_pixels,sizeof preview_pixels);
+    preview_write(header,sizeof header);
+    preview_write(preview_pixels,sizeof preview_pixels);
 }
 
 void scanner_status(void)
@@ -97,6 +111,48 @@ void scanner_status(void)
     int n=snprintf(msg,sizeof msg,"[CAM] %s frames=%u vsync=1 href=2 pwdn=14 rst=21 uart=6,7\r\n",
                    status[atomic_load(&camera_state)],atomic_load(&frames));
     if (n>0 && n<sizeof msg) ble_send((const uint8_t *)msg,(size_t)n);
+}
+
+/* A live sensor that produces no frame is almost always a broken parallel bus.
+ * Count level transitions on every DVP line over ~20 ms: a running sensor keeps
+ * PCLK, HREF and D0-D7 busy, while a dead wire stays parked. */
+static void probe_camera_pins(void)
+{
+    static const int pins[]={11,9,8,10,12,18,17,16,13,1,2};
+    static const char *const names[]={"D0","D1","D2","D3","D4","D5","D6","D7",
+                                      "PCLK","VSYNC","HREF"};
+    enum { LINES=11, SAMPLES=4000 };
+    unsigned edges[LINES]={0};
+    int last[LINES];
+    for (int i=0;i<LINES;i++) last[i]=-1;
+    for (unsigned n=0;n<SAMPLES;n++) {
+        for (int i=0;i<LINES;i++) {
+            const int v=gpio_get_level(pins[i]);
+            if (last[i]>=0 && v!=last[i]) edges[i]++;
+            last[i]=v;
+        }
+        esp_rom_delay_us(5);
+    }
+    char msg[240];
+    int len=0;
+    for (int i=0;i<LINES && len<(int)sizeof msg-16;i++)
+        len+=snprintf(msg+len,sizeof msg-(size_t)len,"%s=%u ",names[i],edges[i]);
+    ESP_LOGW("pins","%s",msg);
+    /* Pull test on the two sync lines. A floating (broken) wire follows the
+     * internal pull; a driven line ignores it. */
+    gpio_set_pull_mode(1,GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(2,GPIO_PULLUP_ONLY);
+    esp_rom_delay_us(200);
+    const int vs_up=gpio_get_level(1), hs_up=gpio_get_level(2);
+    gpio_set_pull_mode(1,GPIO_PULLDOWN_ONLY);
+    gpio_set_pull_mode(2,GPIO_PULLDOWN_ONLY);
+    esp_rom_delay_us(200);
+    const int vs_dn=gpio_get_level(1), hs_dn=gpio_get_level(2);
+    gpio_set_pull_mode(1,GPIO_FLOATING);
+    gpio_set_pull_mode(2,GPIO_FLOATING);
+    esp_rom_delay_us(200);
+    ESP_LOGW("pins","pull-up vsync=%d href=%d pull-down vsync=%d href=%d",
+             vs_up,hs_up,vs_dn,hs_dn);
 }
 
 static bool camera_start(void)
@@ -109,7 +165,7 @@ static bool camera_start(void)
         .pin_d4=12, .pin_d5=18, .pin_d6=17, .pin_d7=16,
         .pin_vsync=1, .pin_href=2, .pin_pclk=13,
         .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_VGA,
-        .fb_count=1, .fb_location=CAMERA_FB_IN_PSRAM, .grab_mode=CAMERA_GRAB_WHEN_EMPTY
+        .fb_count=2, .fb_location=CAMERA_FB_IN_PSRAM, .grab_mode=CAMERA_GRAB_LATEST
     };
     if (!decoder) decoder=quirc_new();
     if (!decoder || quirc_resize(decoder,QR_WIDTH,QR_HEIGHT)!=0) return false;
@@ -144,6 +200,7 @@ static void scan_task(void *unused)
         logstore_printf("camera retry cycle failed; retrying");
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    probe_camera_pins();
     camera_fb_t *probe=esp_camera_fb_get();
     camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==QR_WIDTH &&
                  probe->height==QR_HEIGHT && probe->len==QR_WIDTH*QR_HEIGHT ? 2 : 3;
