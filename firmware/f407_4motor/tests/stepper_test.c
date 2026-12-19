@@ -137,12 +137,12 @@ static void test_camera_lift(void)
     assert(stepper_camera_ready() && moves == before);
     cfg.step_limit_ma = 1000;
     assert(stepper_move(16000,60)); advance(150);
-    assert(!saved && move_pulses == 16000);
+    assert(move_pulses == 16000 && saved);   /* the record survives the move */
     pos = 5*65536; flags |= 2; advance(350);
     assert(saved && checkpoint.offset == -5*65536 && !stepper_busy());
     pos = 0;
     assert(stepper_prepare_camera()); advance(150);
-    assert(!saved && move_pulses == -16000 && !stepper_camera_ready());
+    assert(move_pulses == -16000 && !stepper_camera_ready());
     pos = -5*65536; flags |= 2; advance(350);
     assert(saved && stepper_camera_ready() && checkpoint.offset == 0);
 
@@ -155,24 +155,32 @@ static void test_camera_lift(void)
     /* The whole 12 mm correction leaves as one command; no 10 mm segmentation. */
     assert(stepper_mark_height(26284)); advance(80);
     assert(stepper_prepare_camera()); advance(150);
-    assert(move_pulses == -38400 && !saved);
+    assert(move_pulses == -38400);
     pos -= 12*65536; flags |= 2; advance(600);
     assert(stepper_camera_ready() && saved && checkpoint.offset == 0);
+
+    /* A move that faulted leaves the record valid and the slide elsewhere:
+     * drive back to the recorded height instead of demanding a fresh mark. */
     pos += 65536;
-    assert(stepper_prepare_camera()); advance(180);
-    expect_fault("HEIGHT_UNKNOWN");
+    assert(stepper_prepare_camera()); advance(150);
+    assert(move_pulses == -3200 && !stepper_camera_ready());
+    pos -= 65536; flags |= 2; advance(400);
+    assert(stepper_camera_ready() && saved);
+
+    /* A failed save at the end of a lift still trips HEIGHT_FLASH. */
     assert(stepper_mark_height(27384)); advance(80);
     write_failure = true;
     before = moves;
-    assert(stepper_prepare_camera()); advance(180);
+    assert(stepper_prepare_camera()); advance(150);
+    assert(moves == before + 1);
+    pos -= 65536; flags |= 2; advance(400);
     expect_fault("HEIGHT_FLASH");
-    assert(moves == before);
     write_failure = false;
     assert(stepper_prepare_camera()); advance(150);
     stepper_stop(); advance(200);
-    assert(!saved && !stepper_camera_ready());
+    assert(saved && !stepper_camera_ready());
     assert(stepper_prepare_camera()); advance(180);
-    expect_fault("HEIGHT_UNSET");
+    assert(stepper_camera_ready());
 
     /* No 10 mm cap: a single command may cover the whole stroke. */
     flags = 0;

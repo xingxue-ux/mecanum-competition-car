@@ -7,7 +7,9 @@
  * A single command may cover the whole stroke. */
 enum { STEPPER_PULSES_PER_MM = 3200, STEPPER_STROKE_100MM = 27984,
        STEPPER_MAX_PULSES = 895488 };
-#define STEPPER_DEFAULT_RPM 300U
+/* 240 rpm leaves torque margin on the 1 mm screw at 1000 mA; 300 rpm tripped
+ * the drive fault bit during a camera lift and cost the stored height. */
+#define STEPPER_DEFAULT_RPM 240U
 
 void stepper_init(void);
 void stepper_poll(void);

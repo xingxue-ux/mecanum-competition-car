@@ -198,8 +198,13 @@ static bool prepare_segment(void)
         else if (llabs(position) <= CAMERA_TOLERANCE)
             camera_position = position + last.offset;
         else {
-            trip("HEIGHT_UNKNOWN");
-            return false;
+            /* The height record is still valid but the slide is somewhere
+             * else: a move that faulted before save_height() could follow.
+             * Drive back to the recorded position instead of blocking the
+             * route and asking the operator for a fresh mark. */
+            log_printf("[STEP] 高度记录偏差 %ld counts，按记录位置回高位\r\n",
+                       (long)(position - last.position));
+            camera_position = (int64_t)last.position + last.offset;
         }
     }
     if (camera_move) {
@@ -223,10 +228,6 @@ static bool prepare_segment(void)
         speed = STEPPER_DEFAULT_RPM;
         timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
         log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
-    }
-    if (!tracking_height && !config_lift_write(NULL)) {
-        trip("HEIGHT_FLASH");
-        return false;
     }
     tracking_height = true;
     return true;
