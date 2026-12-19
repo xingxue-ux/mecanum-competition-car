@@ -36,11 +36,11 @@ static float s_side_rpm;
 #define TURN_SETTLE_MS   350U
 #define TURN_TIMEOUT_MS 30000U
 
-/* 末端低速逼近及横向纠偏 */
-#define MOVE_FINAL_RPM            8   /* 最小有效正速度 */
-#define MOVE_FINAL_APPROACH_MM   32   /* 预测制动后保留一段确定性低速逼近 */
+/* 运动速度与主动制动参数 */
+#define MOVE_FINAL_RPM            8   /* 非路线逼近的速度下限 */
 #define BRAKE_SETTLE_SPEED_MM_S   8
 #define BRAKE_SETTLE_MS         300U
+#define CENTER_MOVE_RPM          30
 
 
 #define MOVE_STALL_MS  2500U
@@ -249,7 +249,7 @@ const char *motion_get_last_stop_reason(void)
 
 static void stop_with_reason(const char *reason)
 {
-    if (s_kind == MOTION_TURN) {
+    if (s_kind == MOTION_TURN || s_center_move) {
         imu_set_translation_inhibit(false);
         speed_ctrl_set_start_boost(false);
     }
@@ -371,6 +371,9 @@ void motion_route_move_at(int32_t mm_x, int32_t mm_y, int32_t heading_deg)
 void motion_center_move(int32_t mm_x, int32_t mm_y, int32_t heading_deg)
 {
     if (motion_busy() || (mm_x == 0) == (mm_y == 0)) return;
+    /* Center corrections use their normal correction speed. Seed the wheel PI
+     * integral so that the short move does not spend seconds overcoming stiction. */
+    speed_ctrl_set_start_boost(true);
     motion_route_move_at(mm_x, mm_y, heading_deg);
     s_center_move = true;
 }
@@ -632,7 +635,7 @@ static void update_move(uint32_t elapsed_ms, int32_t mid_d10,
             s_still_ms = 0;
         } else {
             s_still_ms += elapsed_ms;
-            if (s_still_ms >= MOVE_STALL_MS) {
+            if (s_still_ms >= MOVE_STALL_MS && !s_center_move) {
                 g_motion_move_stalled = true;
                 stop_with_reason("失速保护");
                 return;
@@ -641,20 +644,17 @@ static void update_move(uint32_t elapsed_ms, int32_t mid_d10,
     }
     int32_t rpm;
     if (brake_on_target) {
-        /* 圆心微调沿用定距制动，限制短行程滑行量。 */
+        /* Center corrections keep the normal correction speed until the
+         * encoder-based active brake point. */
         int32_t limit = profile_config.move_rpm;
-        if (s_center_move && limit > 18) limit = 18;
+        if (s_center_move) {
+            if (limit > CENTER_MOVE_RPM) limit = CENTER_MOVE_RPM;
+        }
         rpm = profile_slew(&s_profile.rpm, (float)limit, elapsed_ms);
         s_profile.slowing = false;
     } else {
         rpm = profile_approach(&s_profile,remain,along_speed,
               motion_translation_scale(c,s),profile_config.move_rpm,MOVE_FINAL_RPM,elapsed_ms,false);
-        if (remain <= MOVE_FINAL_APPROACH_MM) {
-            /* 后退和右移使用原低速末段。 */
-            rpm = MOVE_FINAL_RPM;
-            s_profile.rpm = (float)rpm;
-            s_profile.slowing = false;
-        }
     }
     if(!rpm) { stop_with_reason("规划速度为零"); return; }
     int32_t side=motion_cross_correction(cross_mm,cross_speed);

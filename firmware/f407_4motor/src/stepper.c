@@ -220,7 +220,7 @@ static bool prepare_segment(void)
         /* Positive pulses lower the slide. The whole remaining travel goes out
          * as one command; only the physical stroke bound above limits it. */
         pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
-        speed = 60;
+        speed = STEPPER_DEFAULT_RPM;
         timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
         log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
     }
@@ -555,12 +555,12 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
 
 bool stepper_prepare_camera(void)
 {
-    return begin_move(0, 60, true);
+    return begin_move(0, STEPPER_DEFAULT_RPM, true);
 }
 
 bool stepper_move(int32_t requested, uint16_t rpm)
 {
-    if (!rpm || rpm>120 || requested < -STEPPER_MAX_PULSES ||
+    if (!rpm || rpm > STEPPER_DEFAULT_RPM || requested < -STEPPER_MAX_PULSES ||
         requested > STEPPER_MAX_PULSES ||
         labs(requested) < 8) return false;
     return begin_move(requested, rpm, false);

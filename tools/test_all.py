@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FW = ROOT / "firmware/f407_4motor"
 SUITES = {
     "vision": ("task_code", "competition", "k230"),
+    "mission": (),
     "imu_mount": ("imu_mount",),
     "teach": ("teach",),
     "inertial": ("inertial",),

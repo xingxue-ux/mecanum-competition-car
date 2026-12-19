@@ -101,8 +101,11 @@ YOLO_CX = 157
 YOLO_CY = 177
 YOLO_PX2MM_X = 50.0 / 60
 YOLO_PX2MM_Y = 50.0 / 108
-MEASURE_FRAMES = 3
 CENTER_JITTER_PX = 5
+CENTER_STABLE_MS = 1000
+CENTER_SEARCH_TIMEOUT_MS = 3000
+COARSE_CONFIRM_FRAMES = 2
+CENTER_OUTLIER_FRAMES = 3
 
 # ============================================================
 # 启停判断参数
@@ -492,32 +495,72 @@ def measure_target():
     # 切换分辨率后等待曝光稳定，后续复测时清掉停稳前的缓冲帧。
     for _ in range(14 if switching else 4):
         sensor.snapshot()
-    observations = []
-    for _ in range(MEASURE_FRAMES):
+
+    anchor = None
+    stable_since = None
+    stable_frames = 0
+    outlier_frames = 0
+    stable_cx = []
+    stable_cy = []
+    search_started = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), search_started) < CENTER_SEARCH_TIMEOUT_MS:
         img = masked_snapshot()
         blob, color = target_blobs(img, True)
         complete = blob is not None
         if not complete:
             blob, color = target_blobs(img, False)
         if blob is None:
-            return None
-        observations.append((color, complete, blob.cx(), blob.cy(), blob.w(), blob.h()))
-    colors = [item[0] for item in observations]
-    modes = [item[1] for item in observations]
-    xs = [item[2] for item in observations]
-    ys = [item[3] for item in observations]
-    if (len(set(colors)) != 1 or len(set(modes)) != 1 or
-            max(xs) - min(xs) > CENTER_JITTER_PX or max(ys) - min(ys) > CENTER_JITTER_PX):
-        return None
-    mid = MEASURE_FRAMES // 2
-    cx, cy = sorted(xs)[mid], sorted(ys)[mid]
-    color, complete, _, _, w, h = observations[mid]
-    x, y = blob.x(), blob.y()
-    img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
-    img.draw_cross(cx, cy, color=(0, 255, 0), thickness=2)
-    img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
-    Display.show_image(img)
-    return color, complete, cx, cy, w, h
+            anchor = None
+            stable_since = None
+            stable_frames = 0
+            outlier_frames = 0
+            stable_cx = []
+            stable_cy = []
+            Display.show_image(img)
+            continue
+
+        cx, cy = blob.cx(), blob.cy()
+        x, y, w, h = blob.rect()
+        current = (color, complete)
+        stable = (anchor is not None and current == anchor[:2] and
+                  abs(cx - anchor[2]) <= CENTER_JITTER_PX and
+                  abs(cy - anchor[3]) <= CENTER_JITTER_PX)
+        if not stable:
+            outlier_frames += 1
+            kind_changed = anchor is None or current != anchor[:2]
+            if kind_changed or outlier_frames >= CENTER_OUTLIER_FRAMES:
+                anchor = (color, complete, cx, cy, x, y, w, h)
+                stable_since = time.ticks_ms()
+                stable_frames = 1
+                outlier_frames = 0
+                stable_cx = [cx]
+                stable_cy = [cy]
+        else:
+            stable_frames += 1
+            outlier_frames = 0
+            stable_cx.append(cx)
+            stable_cy.append(cy)
+            if len(stable_cx) > 5:
+                stable_cx.pop(0)
+                stable_cy.pop(0)
+
+        ready = (stable and complete and
+                 time.ticks_diff(time.ticks_ms(), stable_since) >= CENTER_STABLE_MS)
+        if not complete and stable and stable_frames >= COARSE_CONFIRM_FRAMES:
+            ready = True
+        if ready:
+            median_cx = sorted(stable_cx)[len(stable_cx) // 2]
+            median_cy = sorted(stable_cy)[len(stable_cy) // 2]
+            img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
+            img.draw_cross(median_cx, median_cy, color=(0, 255, 0), thickness=2)
+            img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
+            Display.show_image(img)
+            return anchor[0], anchor[1], median_cx, median_cy, anchor[6], anchor[7]
+
+        img.draw_rectangle(x, y, w, h, color=(255, 255, 0), thickness=2)
+        img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
+        Display.show_image(img)
+    return None
 
 
 def run_yolo():

@@ -7,6 +7,7 @@
  * A single command may cover the whole stroke. */
 enum { STEPPER_PULSES_PER_MM = 3200, STEPPER_STROKE_100MM = 27984,
        STEPPER_MAX_PULSES = 895488 };
+#define STEPPER_DEFAULT_RPM 300U
 
 void stepper_init(void);
 void stepper_poll(void);

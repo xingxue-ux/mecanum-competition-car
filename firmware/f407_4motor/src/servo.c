@@ -20,8 +20,9 @@ void servo_init(void)
         g_servo_angle[i] = SERVO_ANGLE_MAX / 2;
         servo_release(i);
     }
-    int16_t boot = config_get()->gimbal_boot_deg;
-    if (!FIELD_TEST_BOOT && boot >= 0) servo_set_angle(SERVO_GIMBAL, boot);
+    /* Competition startup owns the first commanded pose. In particular PE2
+       must be able to command the gimbal to 0 without an earlier boot pulse
+       already having moved it to the same angle. */
 }
 
 void servo_release(uint8_t idx)
@@ -44,6 +45,22 @@ void servo_set_angle(uint8_t idx, int16_t angle)
     servo_pwm_write(idx, pulse);
     g_servo_pulse_us[idx] = pulse;
     g_servo_angle[idx] = angle;
+}
+
+void servo_set_angle10(uint8_t idx, int16_t angle10)
+{
+    if (idx >= SERVO_COUNT) return;
+    servo_ramp_cancel();
+    if (angle10 < 0) angle10 = 0;
+    if (angle10 > SERVO_ANGLE_MAX * 10) angle10 = SERVO_ANGLE_MAX * 10;
+    const servo_limits_t *p = &config_get()->servo[idx];
+    const uint32_t span = p->max_us - p->min_us;
+    const uint16_t pulse = p->min_us +
+        (span * (uint32_t)angle10 + (SERVO_ANGLE_MAX * 10U) / 2U) /
+        (SERVO_ANGLE_MAX * 10U);
+    servo_pwm_write(idx, pulse);
+    g_servo_pulse_us[idx] = pulse;
+    g_servo_angle[idx] = (int16_t)((angle10 + 5) / 10);
 }
 
 void servo_set_pulse_us(uint8_t idx, uint16_t pulse)

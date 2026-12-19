@@ -31,7 +31,7 @@ int main(void)
     assert(!servo_ramp_start(SERVO_GIMBAL, 500U, 10000U));
     assert(!servo_ramp_active());
     servo_set_pulse_us(SERVO_GIMBAL, 2500U);
-    assert(hw[0] == 2500U && servo_get_angle(0) == 270);
+    assert(hw[0] == 2500U && servo_get_angle(0) == 180);
 
     /* 2500 -> 500 us in 10 s: 500 hardware updates at exactly 20 ms. */
     assert(servo_ramp_start(SERVO_GIMBAL, 500U, 10000U));

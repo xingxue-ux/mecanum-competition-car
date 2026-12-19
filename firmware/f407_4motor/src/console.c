@@ -22,6 +22,7 @@
 #include "competition.h"
 #include "console.h"
 #include "route11.h"
+#include "mission.h"
 #include "clock.h"
 
 static char line_buffer[CONSOLE_LINE_MAX];
@@ -110,8 +111,8 @@ static void help(char *args)
     echo(" prun/pstop 路径执行/停止 | dwell [ms] 默认停留\r\n");
     echo(" cal [kx ky kw] | prof [G path accel decel kp] | k <kp> <ki>\r\n");
     echo(" auto <0|1> | loop <0|1> | save/restore 配置\r\n");
-    echo(" J <1..3> <0..270> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
-    echo(" step [info|mark height_0.01mm|limit mA|move pulses rpm|stop|reset] X42S\r\n");
+    echo(" J <1..3> <0..180> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
+    echo(" step [info|mark height_0.01mm|limit mA|move pulses [rpm=300]|stop|reset] X42S\r\n");
     echo(" qr [scan|plan] 任务码 | k230 [STOP|YOLO|TRA1..3] 视觉\r\n");
     echo(" r11 auto | r11 | r11? | r11 stop | S\r\n");
     echo(" ?/h 帮助\r\n> ");
@@ -539,8 +540,14 @@ static void stepper_command(char *args)
             config_get()->step_limit_ma = (int32_t)a;
         } else if (!strcmp(op, "move") &&
                    parse_long(next_token(&cursor), -STEPPER_MAX_PULSES,
-                              STEPPER_MAX_PULSES, &a) &&
-                   parse_long(next_token(&cursor), 1, 120, &b) && no_more_tokens(&cursor)) {
+                              STEPPER_MAX_PULSES, &a)) {
+            const char *rpm_text = next_token(&cursor);
+            b = STEPPER_DEFAULT_RPM;
+            if ((rpm_text && !parse_long(rpm_text, 1, STEPPER_DEFAULT_RPM, &b)) ||
+                !no_more_tokens(&cursor)) {
+                echo("[错误] step move <pulses> [rpm=300]\r\n");
+                return;
+            }
             if (!stepper_move((int32_t)a, (uint16_t)b)) echo("[STEP] rejected\r\n");
         } else if (!strcmp(op, "stop") && no_more_tokens(&cursor)) {
             stepper_stop();
@@ -700,6 +707,7 @@ static const command_t *find_command(const char *name)
 
 static void stop_all(void)
 {
+    if (mission_active()) mission_abort("CONSOLE_STOP", millis());
     route11_abort("STOP", millis());
     teach_stop("STOP");
     stepper_stop();
@@ -720,11 +728,11 @@ static void execute(char *line)
         route11_report(millis());
         return;
     }
-    if (route11_active() && !strcmp(p, "~X")) {
+    if ((mission_active() || route11_active()) && !strcmp(p, "~X")) {
         stop_all();
         return;
     }
-    if (route11_active() && *p == '~') {
+    if ((mission_active() || route11_active()) && *p == '~') {
         if (!strcmp(p, "~?")) teach_command(p);
         else echo("[R11] BUSY\r\n");
         return;
@@ -748,6 +756,10 @@ static void execute(char *line)
         stop_all();
         return;
     }
+    if (!strcmp(name, "mission") || !strcmp(name, "mis")) {
+        mission_report(millis());
+        return;
+    }
     if (teach_active()) {
         teach_stop("CONFLICT");
         return;
@@ -769,11 +781,12 @@ static void execute(char *line)
         }
         return;
     }
-    if (route11_active() && !strcmp(name, "pstop")) {
+    if ((mission_active() || route11_active()) && !strcmp(name, "pstop")) {
         stop_all();
         return;
     }
-    if (route11_active() && strcmp(name,"t") && strcmp(name,"pose") &&
+    if ((mission_active() || route11_active()) && strcmp(name,"t") &&
+        strcmp(name,"pose") &&
         strcmp(name,"?") && strcmp(name,"h")) {
         echo("[R11] BUSY\r\n");
         return;

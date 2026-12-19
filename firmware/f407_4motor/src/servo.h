@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 #define SERVO_COUNT             3U
-#define SERVO_ANGLE_MAX         270
+#define SERVO_ANGLE_MAX         180
 
 typedef enum {
     SERVO_GIMBAL = 0,
@@ -35,8 +35,10 @@ void servo_init(void);
 void servo_center(uint8_t idx);
 void servo_release(uint8_t idx);
 
-/** Set an open-loop angle, clamped to 0..270 degrees. */
+/** Set an open-loop angle, clamped to 0..180 degrees. */
 void servo_set_angle(uint8_t idx, int16_t angle_deg);
+/** Set an angle in tenths of a degree, useful for calibrated half-degree stops. */
+void servo_set_angle10(uint8_t idx, int16_t angle10);
 
 /** Set a raw pulse width in microseconds, clamped to the channel limits. */
 void servo_set_pulse_us(uint8_t idx, uint16_t pulse_us);

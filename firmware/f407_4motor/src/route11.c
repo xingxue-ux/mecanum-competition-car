@@ -37,9 +37,9 @@ static const leg_t legs[] = {
 };
 enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 10000,
        CAMERA_READY_MS = 15000, BUTTON_DEBOUNCE_MS = 30, BUTTON_DELAY_MS = 1000,
+       START_RETRY_MS = 5000,
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
-enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
-       CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
+enum { CENTER_TOL_MM = 5, CENTER_MAX_MM = 200, CENTER_TIMEOUT_MS = 60000 };
 /* Route 1 steps aside so the camera can frame the QR code off the line. */
 enum { SCAN_SHIFT_MM = 100, SCAN_SHIFT_TOL_MM = 15, SCAN_SHIFT_TIMEOUT_MS = 15000 };
 typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN,
@@ -55,10 +55,33 @@ static unsigned start_zone;
 static bool button_down = true;
 static bool raw_down = true;
 static uint32_t center_started;
-static unsigned center_hits, center_misses, center_moves;
 static unsigned center_color;
 static int32_t trim_mm;
+static int32_t center_second_mm;
+static bool center_second_forward;
+static bool center_second_pending;
 static route_action_t trim_action;
+static const char *reported_start_blocker;
+
+static const char *start_blocker(bool stationary)
+{
+    if (!stationary) return "NOT_STATIONARY";
+    if (motion_busy()) return "MOTION_BUSY";
+    if (!imu_ok()) return "IMU";
+    if (!speed_ctrl_is_enabled()) return "PI_DISABLED";
+    if (!stepper_ready()) return "STEPPER";
+    if (imu_data()->quiet_ms < 260U) return "IMU_QUIET";
+    if (abs(imu_rate_d10()) > 10) return "IMU_RATE";
+    return NULL;
+}
+
+static void report_start_blocker(const char *blocker)
+{
+    if (blocker && blocker != reported_start_blocker) {
+        log_printf("[R11] WAIT_START source=%s\r\n", blocker);
+    }
+    reported_start_blocker = blocker;
+}
 
 static unsigned route_length(void)
 {
@@ -82,6 +105,11 @@ bool route11_active(void)
 }
 
 bool route11_faulted(void) { return phase == FAULT; }
+
+bool route11_camera_light(void)
+{
+    return phase == ALIGN || phase == TRIM;
+}
 
 static int32_t current_amount(void)
 {
@@ -208,8 +236,7 @@ static void launch(uint32_t now)
 
 static bool prepare_route(uint32_t now, bool stationary, unsigned zone)
 {
-    if (!route11_button_ready(stationary) || imu_data()->quiet_ms < 260U ||
-        abs(imu_rate_d10()) > 10) return false;
+    if (start_blocker(stationary)) return false;
     if (!stepper_prepare_camera()) return false;
     leg = 0;
     start_zone = zone;
@@ -232,40 +259,44 @@ bool route11_auto(uint32_t now, bool stationary)
 
 bool route11_button_ready(bool stationary)
 {
-    return stationary && !motion_busy() && imu_ok() && speed_ctrl_is_enabled() &&
-           stepper_ready();
+    return start_blocker(stationary) == NULL;
 }
 
 /* Require a stable release even when PE2 is held during reset. Only a new
  * press can start a route. An edge seen while running can only stop it. */
 void route11_button_poll(uint32_t now, bool pressed, bool stationary)
 {
-    static bool start_allowed;
     static uint32_t changed;
     if (pressed != raw_down) {
         raw_down = pressed;
         changed = now;
-        start_allowed = pressed && !route11_active() && route11_button_ready(stationary);
     }
     if (pressed == button_down || now - changed < BUTTON_DEBOUNCE_MS) return;
     button_down = pressed;
     if (!pressed) {
-        if (phase == BUTTON_WAIT) armed_at = now;
+        /* Start the retry window after release, not while the user is still
+         * holding the button. */
+        if (phase == BUTTON_WAIT) {
+            armed_at = now;
+            reason = "BUTTON_WAIT";
+            route11_report(now);
+        }
         return;
     }
     if (route11_active()) {
         stop_route(IDLE, "BUTTON_STOP", now);
         return;
     }
-    if (!start_allowed || !route11_button_ready(stationary)) {
-        log_printf("[R11] BUTTON_NOT_READY\r\n");
-        return;
-    }
 
+    /* A fresh press always arms the start gate. Live readiness is retried in
+     * BUTTON_WAIT so a transient IMU or X42S startup delay cannot reject it. */
     leg = 0;
     start_zone = 0;
     phase = BUTTON_WAIT;
     reason = "BUTTON_WAIT";
+    armed_at = now;
+    reported_start_blocker = NULL;
+    report_start_blocker(start_blocker(stationary));
     route11_report(now);
 }
 
@@ -367,7 +398,10 @@ static void poll_center_nudge(uint32_t now, bool stationary)
     }
     if (now - settled < DWELL_MS) return;
     center_started = now;
-    center_hits = center_misses = center_moves = center_color = 0;
+    center_color = 0;
+    center_second_mm = 0;
+    center_second_forward = false;
+    center_second_pending = false;
     request_center(now);
 }
 
@@ -408,6 +442,32 @@ static void poll_scan_shift(uint32_t now, bool stationary)
     route11_report(now);
 }
 
+static int32_t center_mm(int32_t tenths_mm)
+{
+    return tenths_mm >= 0 ? (tenths_mm + 5) / 10 : (tenths_mm - 5) / 10;
+}
+
+static void finish_center(uint32_t now)
+{
+    phase = WAIT;
+    settled = now;
+    reason = "CENTERED";
+    route11_report(now);
+}
+
+static void begin_center_move(int32_t distance, bool forward_move,
+                              uint32_t now, const char *why)
+{
+    trim_mm = abs(distance);
+    trim_action = forward_move ?
+        (distance > 0 ? FORWARD : BACK) : (distance > 0 ? LEFT : RIGHT);
+    motion_center_move(forward_move ? distance : 0,
+                       forward_move ? 0 : distance, planned_heading_deg);
+    phase = TRIM;
+    reason = why;
+    route11_report(now);
+}
+
 static void poll_center(uint32_t now, bool stationary)
 {
     if (now - center_started >= CENTER_TIMEOUT_MS) {
@@ -426,7 +486,13 @@ static void poll_center(uint32_t now, bool stationary)
         if (!recorded || abs(distance - trim_mm) > 15) {
             route11_abort(g_motion_move_stalled ? "STALL" : "CENTER_MOVE", now);
         } else if (stationary && abs(imu_rate_d10()) <= 10) {
-            request_center(now);
+            if (center_second_pending) {
+                center_second_pending = false;
+                begin_center_move(center_second_mm, center_second_forward,
+                                  now, "CENTER_MOVE_2");
+            } else {
+                finish_center(now);
+            }
         }
         return;
     }
@@ -436,9 +502,7 @@ static void poll_center(uint32_t now, bool stationary)
     }
     if (k230_state() == K_WAIT_YOLO) return;
     if (k230_yolo_missed()) {
-        center_hits = 0;
-        if (++center_misses >= 3) route11_abort("CENTER_LOST", now);
-        else request_center(now);
+        route11_abort("CENTER_LOST", now);
         return;
     }
     k230_sample_t sample;
@@ -446,7 +510,6 @@ static void poll_center(uint32_t now, bool stationary)
         route11_abort("CENTER_RX", now);
         return;
     }
-    center_misses = 0;
     if (sample.color < 1U || sample.color > 3U) {
         route11_abort("CENTER_COLOR", now);
         return;
@@ -456,72 +519,60 @@ static void poll_center(uint32_t now, bool stationary)
         route11_abort("CENTER_COLOR_CHANGED", now);
         return;
     }
-    /* Camera offsets are in tenths of a mm, positive right/back.
-       A partial-color centroid is only a directional cue. */
-    const int32_t forward = -sample.dy10;
-    const int32_t left = -sample.dx10;
-    const bool lateral = abs(left) > abs(forward);
-    const int32_t offset = lateral ? left : forward;
-    log_printf("[R11] %s color=%u dx10=%ld dy10=%ld\r\n",
-               sample.coarse ? "APPROACH" : "CENTER", (unsigned)sample.color,
-               (long)sample.dx10, (long)sample.dy10);
-    if (sample.coarse) {
-        center_hits = 0;
-        if (center_moves >= CENTER_MAX_MOVES || abs(offset) > CENTER_MAX_10) {
-            route11_abort("APPROACH_RANGE", now);
-            return;
-        }
-        ++center_moves;
-        trim_mm = 10;
-        const int32_t delta = offset > 0 ? trim_mm : -trim_mm;
-        trim_action = lateral ? (delta > 0 ? LEFT : RIGHT) : (delta > 0 ? FORWARD : BACK);
-        motion_center_move(lateral ? 0 : delta, lateral ? delta : 0, planned_heading_deg);
-        phase = TRIM;
-        reason = "APPROACH_COLOR";
-        route11_report(now);
-        return;
-    }
-    if (abs(offset) <= CENTER_TOL_10) {
-        if (++center_hits < 2) {
-            request_center(now);
-            return;
-        }
-        phase = WAIT;
-        settled = now;
-        reason = "CENTERED";
-        route11_report(now);
-        return;
-    }
-    center_hits = 0;
-    /* Reject offsets outside the verified local correction range. */
-    if (abs(offset) > CENTER_MAX_10 || center_moves >= CENTER_MAX_MOVES) {
+    /* The K230 latches only after the material is stationary for one second.
+       Convert this one observation into a fixed chassis-frame target and never
+       re-read the material while moving. */
+    const int32_t forward = center_mm(-sample.dx10);
+    const int32_t left = center_mm(sample.dy10);
+    log_printf("[R11] CENTER LATCH color=%u dx10=%ld dy10=%ld forward=%ld left=%ld\r\n",
+               (unsigned)sample.color, (long)sample.dx10, (long)sample.dy10,
+               (long)forward, (long)left);
+    if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
         route11_abort("CENTER_RANGE", now);
         return;
     }
-    ++center_moves;
-    trim_mm = (abs(offset) + 5) / 10;
-    if (trim_mm > CENTER_STEP_MM) trim_mm = CENTER_STEP_MM;
-    const int32_t delta = offset > 0 ? trim_mm : -trim_mm;
-    trim_action = lateral ? (delta > 0 ? LEFT : RIGHT) : (delta > 0 ? FORWARD : BACK);
-    motion_center_move(lateral ? 0 : delta, lateral ? delta : 0, planned_heading_deg);
-    phase = TRIM;
-    reason = "CENTER_MOVE";
-    route11_report(now);
+    if (abs(forward) <= CENTER_TOL_MM && abs(left) <= CENTER_TOL_MM) {
+        finish_center(now);
+        return;
+    }
+
+    const bool first_forward = abs(forward) >= abs(left);
+    const int32_t first = first_forward ? forward : left;
+    const int32_t second = first_forward ? left : forward;
+    center_second_mm = second;
+    center_second_forward = !first_forward;
+    center_second_pending = abs(second) > CENTER_TOL_MM;
+    begin_center_move(first, first_forward, now, "CENTER_MOVE_1");
 }
 
 /* Called from the main loop, including while Bluetooth is silent. */
 void route11_poll(uint32_t now, bool stationary)
 {
     if (!route11_active()) return;
-    if (!imu_ok() || !speed_ctrl_is_enabled()) {
+    if (phase != BUTTON_WAIT && (!imu_ok() || !speed_ctrl_is_enabled())) {
         route11_abort("HEADING_OR_PI", now);
         return;
     }
     if (phase == BUTTON_WAIT) {
-        if (!stationary) {
-            route11_abort("MOVED_IN_WAIT", now);
-        } else if (!button_down && !raw_down && now - armed_at >= BUTTON_DELAY_MS) {
-            if (!prepare_route(now, stationary, 0)) route11_abort("START_NOT_READY", now);
+        /* Wait for a real release before starting either the 1 s settle delay
+         * or the 5 s readiness window. No motion is commanded in this phase. */
+        if (raw_down) return;
+        if (now - armed_at >= START_RETRY_MS) {
+            const char *blocker = start_blocker(stationary);
+            log_printf("[R11] START_TIMEOUT source=%s\r\n",
+                       blocker ? blocker : "STEPPER_PREPARE");
+            route11_abort("START_NOT_READY", now);
+            return;
+        }
+        const char *blocker = start_blocker(stationary);
+        report_start_blocker(blocker);
+        if (blocker) return;
+        if (!button_down && now - armed_at >= BUTTON_DELAY_MS) {
+            /* IMU settling and X42S startup checks are transient. Keep retrying
+             * without commanding motion until all live conditions are ready. */
+            if (!prepare_route(now, stationary, 0)) {
+                report_start_blocker("STEPPER_PREPARE");
+            }
         }
         return;
     }

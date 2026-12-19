@@ -2,7 +2,9 @@
 #include "logstore.h"
 #include "task_code.h"
 #include <stdbool.h>
+#include <stdio.h>
 #include "esp_log.h"
+#include "esp_system.h"
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -10,6 +12,28 @@
 static unsigned long stamp_ms(void)
 {
     return (unsigned long)(xTaskGetTickCount()*portTICK_PERIOD_MS);
+}
+
+static const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXT";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+    default: return "UNKNOWN";
+    }
 }
 
 /* Camera RESET owns GPIO21. Select the BLE bridge at build time. */
@@ -33,15 +57,17 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,256,16384,0,NULL,0));
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_0,&usb_cfg));
     /* A visible banner tells the host that the console bridge is alive. */
-    {
-        const char hello[]="usb console ready\r\n";
-        uart_write_bytes(UART_NUM_0,hello,sizeof hello-1U);
-    }
+    const esp_reset_reason_t reset_reason=esp_reset_reason();
+    char hello[64];
+    int hello_len=snprintf(hello,sizeof hello,"usb console ready reset=%s(%d)\r\n",
+                           reset_reason_name(reset_reason),(int)reset_reason);
+    if (hello_len>0) uart_write_bytes(UART_NUM_0,hello,(size_t)hello_len);
     const bool debug = QR_BLE_DEBUG;
     if (debug) esp_log_level_set("*",ESP_LOG_NONE);
     if (debug) ble_start();
     logstore_init();
-    logstore_printf("=== boot ble=%d", (int)debug);
+    logstore_printf("=== boot ble=%d reset=%s(%d)", (int)debug,
+                    reset_reason_name(reset_reason),(int)reset_reason);
     scanner_start();
 
     /* Only standalone @SCAN lines can start the camera. Ignore console prompts,

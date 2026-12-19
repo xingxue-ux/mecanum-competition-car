@@ -15,6 +15,8 @@ static struct quirc *decoder;
 static atomic_int camera_state;
 static atomic_uint frames;
 static atomic_bool streaming;
+static atomic_bool scan_active;
+static atomic_uint active_ticket;
 static uint32_t stream_seq;
 typedef struct {
     enum { SCAN_TASK, SNAPSHOT, STREAM_WAKE } kind;
@@ -109,8 +111,17 @@ static bool camera_start(void)
         .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_VGA,
         .fb_count=1, .fb_location=CAMERA_FB_IN_PSRAM, .grab_mode=CAMERA_GRAB_WHEN_EMPTY
     };
-    decoder=quirc_new();
-    return decoder && quirc_resize(decoder,QR_WIDTH,QR_HEIGHT)==0 && esp_camera_init(&camera)==ESP_OK;
+    if (!decoder) decoder=quirc_new();
+    if (!decoder || quirc_resize(decoder,QR_WIDTH,QR_HEIGHT)!=0) return false;
+
+    for (unsigned attempt=1; attempt<=5U; ++attempt) {
+        esp_err_t err=esp_camera_init(&camera);
+        if (err==ESP_OK) return true;
+        logstore_printf("camera init failed attempt=%u err=0x%x", attempt, (unsigned)err);
+        esp_camera_deinit();
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    return false;
 }
 
 static bool read_frame(char *out)
@@ -128,11 +139,10 @@ static bool read_frame(char *out)
 
 static void scan_task(void *unused)
 {
-    if (!camera_start()) {
+    while (!camera_start()) {
         camera_state=1;
-        logstore_printf("camera init failed");
-        vTaskDelete(NULL);
-        return;
+        logstore_printf("camera retry cycle failed; retrying");
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
     camera_fb_t *probe=esp_camera_fb_get();
     camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==QR_WIDTH &&
@@ -148,6 +158,8 @@ static void scan_task(void *unused)
         if (xQueueReceive(requests,&request,pdMS_TO_TICKS(20U))!=pdTRUE) continue;
         if (request.kind==STREAM_WAKE) continue;
         if (request.kind==SCAN_TASK) {
+            atomic_store(&active_ticket,request.ticket);
+            atomic_store(&scan_active,true);
             logstore_printf("[%lu] scan %08lX begin", stamp_ms(), (unsigned long)request.ticket);
         }
         if (request.kind==SNAPSHOT) {
@@ -195,6 +207,7 @@ static void scan_task(void *unused)
             } else memcpy(last,now,sizeof(last));
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        atomic_store(&scan_active,false);
     }
 }
 
@@ -208,6 +221,7 @@ void scanner_start(void)
 }
 void scanner_request(uint32_t id)
 {
+    if (atomic_load(&scan_active) && atomic_load(&active_ticket)==id) return;
     atomic_store(&streaming,false);
     camera_request_t request = { .kind = SCAN_TASK, .ticket = id };
     if (requests) xQueueOverwrite(requests,&request);

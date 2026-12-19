@@ -179,7 +179,9 @@ static void test_camera_lift(void)
     pos = 0;
     before = moves;
     assert(!stepper_move(STEPPER_MAX_PULSES + 1, 60) &&
-           !stepper_move(-STEPPER_MAX_PULSES - 1, 60) && !stepper_move(3200, 0));
+           !stepper_move(-STEPPER_MAX_PULSES - 1, 60) &&
+           !stepper_move(3200, 0) &&
+           !stepper_move(3200, STEPPER_DEFAULT_RPM + 1));
     assert(stepper_move(416000, 120)); advance(200);
     assert(moves == before + 1 && move_pulses == 416000 && (flags & 1));
     pos = (int32_t)(416000LL * 65536 / 3200); flags |= 2; advance(500);

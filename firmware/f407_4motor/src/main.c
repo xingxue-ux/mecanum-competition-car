@@ -20,6 +20,7 @@
 #include "k230.h"
 #include "teach.h"
 #include "route11.h"
+#include "mission.h"
 
 /* PC13 板载 LED，低电平点亮。 */
 static void led_init(void)
@@ -191,6 +192,7 @@ int main(void)
                config_ok ? "Flash" : "默认", (long)config->kx, (long)config->ky,
                (long)config->kw, (unsigned)config->path_len);
     log_printf("[启动] 电机已停止\r\n");
+    mission_init(millis());
 
     bool autorun_active = false;
     if (!FIELD_TEST_BOOT && config->auto_run && config->path_len > 0U) {
@@ -222,7 +224,8 @@ int main(void)
 
         const uint32_t now = millis();
         const bool stationary = !nav_busy() && !teach_active() && all_stopped();
-        route11_button_poll(now, (GPIOE->IDR & GPIO_IDR_ID2) == 0U, stationary);
+        const bool pressed = (GPIOE->IDR & GPIO_IDR_ID2) == 0U;
+        mission_button_poll(now, pressed, stationary);
         if (route11_active()) {
             route11_poll(now, stationary);
         }
@@ -237,10 +240,14 @@ int main(void)
             motion_update(elapsed);
             nav_update(elapsed);
             speed_ctrl_update(elapsed);
-            if (route11_active()) route11_poll(millis(), all_stopped());
+            const bool stationary_after_update =
+                !nav_busy() && !teach_active() && all_stopped();
+            mission_poll(millis(), stationary_after_update);
+            if (route11_active()) route11_poll(millis(), stationary_after_update);
 
             /* 姿态跟踪失效后，只允许在无动作、四轮静止时从 Flash 重新找平。 */
             if (!imu_ok() && !motion_busy() && !nav_busy() && !teach_active() &&
+                !mission_active() &&
                 all_stopped() && now - last_rearm >= 1500U) {
                 last_rearm = now;
                 if (imu_restore_saved()) {
@@ -260,10 +267,11 @@ int main(void)
                 nav_run_path();
             }
         }
-        const bool active = route11_active();
-        ring_poll(active);
-        const bool fault = route11_faulted() || (!active && now > 4000U &&
+        const bool active = mission_active() || route11_active();
+        ring_poll(mission_camera_light() || route11_camera_light());
+        const bool fault = mission_faulted() || route11_faulted() ||
+                           (!active && now > 4000U &&
                            (!imu_ok() || !stepper_ready()));
-        led_poll(!active && route11_button_ready(stationary), fault);
+        led_poll(!active && mission_button_ready(stationary), fault);
     }
 }

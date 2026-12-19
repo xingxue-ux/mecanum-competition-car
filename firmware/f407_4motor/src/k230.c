@@ -285,8 +285,10 @@ void k230_poll(void)
             invalidate(K_FAULT,"RX_DROP");
         }
     }
-    if (state!=K_IDLE && state!=K_FAULT &&
-        millis()-since >= (state==K_WAIT_STOP?2000U:5000U)) invalidate(K_FAULT,"TIMEOUT");
+    uint32_t timeout = state == K_WAIT_STOP ? 2000U :
+                       state == K_WAIT_YOLO ? 6500U : 5000U;
+    if (state!=K_IDLE && state!=K_FAULT && millis()-since >= timeout)
+        invalidate(K_FAULT,"TIMEOUT");
     /* Drain multiple frames with a bounded byte budget. */
     uint8_t b;
     unsigned i = 0;
