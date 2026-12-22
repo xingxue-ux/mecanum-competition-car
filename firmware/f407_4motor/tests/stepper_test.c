@@ -158,6 +158,15 @@ static void test_camera_lift(void)
     assert(move_pulses == -38400 && !saved);
     pos -= 12*65536; flags |= 2; advance(600);
     assert(stepper_camera_ready() && saved && checkpoint.offset == 0);
+
+    /* Training mode may return to the saved height from a known live offset. */
+    pos += 65536;
+    before = moves;
+    assert(stepper_prepare_camera_from_saved()); advance(150);
+    assert(moves == before + 1 && move_pulses == -3200);
+    pos -= 65536; flags |= 2; advance(350);
+    assert(stepper_camera_ready() && saved && checkpoint.position == pos);
+
     pos += 65536;
     assert(stepper_prepare_camera()); advance(180);
     expect_fault("HEIGHT_UNKNOWN");

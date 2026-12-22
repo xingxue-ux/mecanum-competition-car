@@ -34,33 +34,31 @@
 typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } route_action_t;
 typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } route_leg_t;
 
-/*
- * The existing field-tested route is one closed field lap. Run it twice: the
- * first lap carries batch one through raw/process/storage, and the second lap
- * skips QR then carries batch two through the same three service areas.
- */
+/* 场地路线是一圈闭合路线，完整任务连续行驶两圈。
+ * 第一圈完成第一批原料、加工和仓储；第二圈使用同一任务码的第二批数据。
+ * 每一行分别保存启停区 1、启停区 2 的动作以及对应毫米或角度。 */
 static const route_leg_t route[] = {
-    {LEFT, LEFT, 150, 150},
-    {BACK, FORWARD, 1040, 1040},
-    {FORWARD, FORWARD, 920, 920},
-    {LEFT, LEFT, 850, 850},
-    {TURN_LEFT, TURN_LEFT, 90, 90},
-    {TURN_RIGHT, TURN_RIGHT, 180, 180},
-    {RIGHT, RIGHT, 1680, 1740},
-    {BACK, BACK, 850, 850},
-    {LEFT, LEFT, 850, 850},
-    {TURN_RIGHT, TURN_RIGHT, 90, 90},
-    {BACK, BACK, 890, 890},
-    {LEFT, LEFT, 850, 850},
-    {TURN_RIGHT, TURN_RIGHT, 90, 90},
-    {TURN_LEFT, TURN_LEFT, 180, 180},
-    {RIGHT, RIGHT, 1740, 1740},
-    {BACK, BACK, 850, 850},
-    {LEFT, LEFT, 850, 850},
-    {TURN_RIGHT, TURN_RIGHT, 90, 90},
-    {TURN_LEFT, TURN_LEFT, 90, 90},
-    {FORWARD, FORWARD, 1950, 1950},
-    {LEFT, RIGHT, 1040, 1040}
+    {LEFT, LEFT, 150, 150},             /* 起步左移，两区共用。 */
+    {BACK, FORWARD, 1040, 1040},        /* 1区后退、2区前进。 */
+    {FORWARD, FORWARD, 920, 920},       /* 扫码后继续回路线。 */
+    {LEFT, LEFT, 850, 850},             /* 去原料区的横向段。 */
+    {TURN_LEFT, TURN_LEFT, 90, 90},     /* 原料区前左转；随后插入50 mm右移和视觉。 */
+    {TURN_RIGHT, TURN_RIGHT, 180, 180}, /* 原料处理完成后掉头。 */
+    {RIGHT, RIGHT, 1680, 1740},         /* 两区右移距离不同。 */
+    {BACK, BACK, 850, 850},             /* 加工区前段。 */
+    {LEFT, LEFT, 850, 850},             /* 进入加工区前的横移。 */
+    {TURN_RIGHT, TURN_RIGHT, 90, 90},   /* 加工区前右转；随后插入视觉。 */
+    {BACK, BACK, 890, 890},             /* 加工完成后继续路线。 */
+    {LEFT, LEFT, 850, 850},             /* 仓储区前段。 */
+    {TURN_RIGHT, TURN_RIGHT, 90, 90},   /* 仓储区前右转；随后插入视觉。 */
+    {TURN_LEFT, TURN_LEFT, 180, 180},   /* 仓储完成后大角度回转。 */
+    {RIGHT, RIGHT, 1740, 1740},         /* 返回侧横移。 */
+    {BACK, BACK, 850, 850},             /* 返回路线。 */
+    {LEFT, LEFT, 850, 850},             /* 返回路线。 */
+    {TURN_RIGHT, TURN_RIGHT, 90, 90},   /* 连续转角第一段。 */
+    {TURN_LEFT, TURN_LEFT, 90, 90},     /* 连续转角第二段。 */
+    {FORWARD, FORWARD, 1950, 1950},     /* 长直线回起点附近。 */
+    {LEFT, RIGHT, 1040, 1040}           /* 第一圈结束动作，两区方向不同。 */
 };
 
 enum {
@@ -78,6 +76,7 @@ enum {
     BOOT_SERVO_SETTLE_MS = 500,
     START_GIMBAL_SETTLE_MS = 500,
     START_GIMBAL_DEG = 180,
+    START_STAGE_DEG = 0,
     BOOT_STAGE_DEG = 0,
     BOOT_GRIPPER_DEG = 110,
     STEPPER_TIMEOUT_MS = 60000,
@@ -120,15 +119,14 @@ static const int32_t store_offset_x10 = 0;
 static const int32_t store_offset_y10 = 0;
 
 typedef enum {
+    /* 上电初始化、待命和 PE2 启动序列。 */
     PHASE_BOOT_SERVO,
     PHASE_BOOT_SERVO_WAIT,
     PHASE_IDLE,
-    PHASE_START_STEPPER,
-    PHASE_START_STEPPER_WAIT,
     PHASE_START_GIMBAL_WAIT,
     PHASE_START_ZONE,
     PHASE_START_ZONE_WAIT,
-    PHASE_START_SAFETY,
+    PHASE_START_SAFETY,   /* 等待按键释放并确认车辆、IMU、丝杆均稳定。 */
     PHASE_ROUTE_MOVE,
     PHASE_ROUTE_NUDGE,
     PHASE_ROUTE_QR_LEFT,
@@ -136,14 +134,14 @@ typedef enum {
     PHASE_ROUTE_QR_RIGHT,
     PHASE_ROUTE_QR_RESET_LOW,
     PHASE_ROUTE_QR_RESET_WAIT,
-    PHASE_ROUTE_ALIGN,
-    PHASE_SERVICE,
-    PHASE_SERVICE_VISION,
+    PHASE_ROUTE_ALIGN,    /* K230 寻找区域并完成二维对准。 */
+    PHASE_SERVICE,        /* 当前区域的固定舵机、丝杆和夹爪流程。 */
+    PHASE_SERVICE_VISION, /* 加工区或仓储区的颜色精对准。 */
     PHASE_FINAL_STEPPER,
     PHASE_FINAL_SERVO,
     PHASE_FINAL_HOLD,
     PHASE_DONE,
-    PHASE_FAULT
+    PHASE_FAULT           /* 安全故障锁存，必须复位/重新上电。 */
 } mission_phase_t;
 
 typedef enum {
@@ -210,7 +208,6 @@ static uint8_t raw_color_retries;
 static uint8_t coarse_reversals;
 static uint8_t coarse_recoveries;
 static uint8_t qr_reset_count;
-static uint8_t boot_stepper_attempts;
 
 static int32_t planned_heading_deg;
 static int32_t center_first_mm;
@@ -240,30 +237,39 @@ static task_code_t task;
 
 static bool elapsed(uint32_t now, uint32_t since, uint32_t ms)
 {
+    /* STM32 的 millis 会溢出；无符号减法让跨过 0xFFFFFFFF 时仍然得到正确间隔。 */
     return now - since >= ms;
 }
 
 static bool stationary_ready(bool stationary)
 {
+    /* 启动正式路线前的总安全条件。不只是“轮子没输出”，还要求：
+     * IMU 正常、速度控制开启、丝杆空闲、车已静稳、角速度足够小。
+     * PE2 启动流程保持当前丝杆高度，不再先移动到固定相机高度。 */
     return stationary && !motion_busy() && imu_ok() &&
            speed_ctrl_is_enabled() && stepper_ready() &&
-           stepper_camera_ready() && imu_data()->quiet_ms >= 260U &&
+           imu_data()->quiet_ms >= 260U &&
            abs(imu_rate_d10()) <= 10;
 }
 
 static bool phaseless_active(void)
 {
+    /* IDLE、DONE、FAULT 都不算“正在跑”；其余阶段都视为任务占用。
+     * 这样主循环很容易判断是否可以接受新的 PE2 启动。 */
     return phase != PHASE_IDLE && phase != PHASE_DONE && phase != PHASE_FAULT;
 }
 
 static void set_phase(mission_phase_t next, uint32_t now)
 {
+    /* 每次换阶段都同时记下进入时间，后面的超时判断全部基于 phase_at。 */
     phase = next;
     phase_at = now;
 }
 
 void mission_abort(const char *reason, uint32_t now)
 {
+    /* 任一环节出错都走这里：停车、停丝杆、停 K230、关补光并锁存故障。
+     * FAULT 不会自动恢复，避免车辆在原因没排除时再次动作。 */
     if (phase == PHASE_FAULT) return;
     motion_stop();
     stepper_stop();
@@ -278,18 +284,22 @@ void mission_abort(const char *reason, uint32_t now)
 
 static void command_servo(uint8_t index, int16_t angle, uint32_t now)
 {
+    /* 发一个整数角度，并记住这条舵机命令从什么时候开始计时。 */
     servo_set_angle(index, angle);
     phase_at = now;
 }
 
 static void command_servo10(uint8_t index, int16_t angle10, uint32_t now)
 {
+    /* angle10 是十分之一度；例如 1250 表示 125.0°。 */
     servo_set_angle10(index, angle10);
     phase_at = now;
 }
 
 static bool service_servo_setup(uint32_t now, int16_t stage_angle)
 {
+    /* 服务动作前的统一姿态：先把载物台转到指定格位，再打开夹爪 110°，
+     * 最后把云台转到 180°。每步隔 800 ms，避免三只舵机同时突然动作。 */
     if (service_setup_step == 0U) {
         command_servo(SERVO_STAGE, stage_angle, now);
         service_setup_step = 1;
@@ -319,6 +329,7 @@ static bool service_servo_setup(uint32_t now, int16_t stage_angle)
 
 static bool start_stepper_mm(int32_t millimetres, uint32_t now)
 {
+    /* 把毫米换成 X42S 的脉冲数。正数向下、负数向上。 */
     if (millimetres == 0) {
         phase_at = now;
         return true;
@@ -333,6 +344,7 @@ static bool start_stepper_mm(int32_t millimetres, uint32_t now)
 
 static bool stepper_wait_ok(uint32_t now, const char *fault)
 {
+    /* 等丝杆动作结束。若超时或驱动报错，就用调用者传入的故障名停车。 */
     if (stepper_busy()) {
         if (elapsed(now, phase_at, STEPPER_TIMEOUT_MS))
             mission_abort(fault ? fault : "STEPPER_TIMEOUT", now);
@@ -347,6 +359,7 @@ static bool stepper_wait_ok(uint32_t now, const char *fault)
 
 static int32_t slot_delta(uint8_t from, uint8_t to)
 {
+    /* 加工/仓储转盘三格间距固定 150 mm；1 在前、2 在基准、3 在后。 */
     /* Slot 1 is in front, 2 at the reference and 3 behind. */
     return ((int32_t)from - (int32_t)to) * SLOT_PITCH_MM;
 }
@@ -358,6 +371,7 @@ static route_action_t leg_action(uint8_t leg)
 
 static int32_t leg_amount(uint8_t leg)
 {
+    /* route 每一行同时有两个距离：根据 K230 识别出的 1/2 号启停区选一个。 */
     return start_zone == 1U ? route[leg].amount1 : route[leg].amount2;
 }
 
@@ -368,6 +382,8 @@ static bool is_turn(route_action_t action)
 
 static void begin_route_leg(uint32_t now, uint8_t leg)
 {
+    /* 开始一段路线。直线可能同时有 X/Y 分量；转弯则只改变规划航向。
+     * 具体行驶和刹停由 motion 模块闭环完成，这里只负责下一段是哪一段。 */
     const route_action_t action = leg_action(leg);
     const int32_t amount = leg_amount(leg);
     route_leg = leg;
@@ -395,6 +411,7 @@ static void begin_route_leg(uint32_t now, uint8_t leg)
 
 static bool route_leg_complete(void)
 {
+    /* 直线段看制动记录距离；转弯看最终角度误差。过大误差不会假装成功。 */
     const route_action_t action = leg_action(route_leg);
     if (is_turn(action)) {
         int32_t error = 0;
@@ -410,6 +427,8 @@ static bool route_leg_complete(void)
 
 static void start_reference_alignment(mission_area_t next_area, uint32_t now)
 {
+    /* 进入区域视觉：清理上一区域留下的视觉状态，打开补光，向 K230 发 YOLO。
+     * 这里的“参考点”是场地上的圆靶，不是原料本身的色块。 */
     area = next_area;
     vision_kind = VISION_REFERENCE;
     vision_step = 1;
@@ -439,6 +458,7 @@ static void start_reference_alignment(mission_area_t next_area, uint32_t now)
 static void start_service_color_vision(uint8_t color, uint8_t resume_step,
                                        uint32_t now)
 {
+    /* 加工/仓储阶段需要找具体颜色。先记录目标颜色和返回步骤，再让 K230 做 TRA。 */
     char command[5];
     expected_color = color;
     vision_kind = VISION_COLOR_CENTER;
@@ -469,6 +489,7 @@ static int32_t rounded_mm(int32_t tenths_mm)
 #if !RAW_PICK_TRAINING
 static bool task_code_ready(void)
 {
+    /* 扫码任务码必须能解析成两批、每批三种颜色，而且槽位都在 1..3。 */
     for (uint8_t batch = 0; batch < 2U; batch++) {
         for (uint8_t item = 0; item < 3U; item++) {
             const load_t *entry = &task.batch[batch][item];
@@ -485,6 +506,7 @@ static bool task_code_ready(void)
 
 static void request_reference_again(uint32_t now)
 {
+    /* 一次 YOLO 只代表当前画面的一帧；需要新一轮画面时重新发 YOLO。 */
     if (!k230_request("YOLO")) {
         mission_abort("REFERENCE_BUSY", now);
         return;
@@ -494,6 +516,8 @@ static void request_reference_again(uint32_t now)
 
 static void start_raw_approach(uint32_t now, int32_t forward, int32_t left)
 {
+    /* 颜色块还未形成完整圆时，仅沿较大误差轴移动；单步最多 20 mm，
+     * 并限制总次数，避免噪声造成来回振荡。 */
     if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
         mission_abort("RAW_APPROACH_RANGE", now);
         return;
@@ -527,6 +551,8 @@ static void start_raw_approach(uint32_t now, int32_t forward, int32_t left)
 
 static void restart_reference_measurement(uint32_t now, const char *why)
 {
+    /* 粗对准来回反向太多次时，先停车、清计数，再重新拍一张图。
+     * 这是防止相机抖动或反光让车持续左右摆。 */
     motion_stop();
     if (++coarse_recoveries > COARSE_RECOVERY_LIMIT) {
         mission_abort("REFERENCE_COARSE_UNSTABLE", now);
@@ -544,6 +570,7 @@ static void restart_reference_measurement(uint32_t now, const char *why)
 
 static bool recorded_move_ok(int32_t target_mm, int32_t tolerance_mm)
 {
+    /* 检查运动模块记录的实际制动距离是否还在容差内。 */
     bool recorded = false;
     int32_t distance = 0;
     motion_get_brake_record(NULL, &distance, &recorded);
@@ -552,6 +579,7 @@ static bool recorded_move_ok(int32_t target_mm, int32_t tolerance_mm)
 
 static void finish_reference_alignment(uint32_t now)
 {
+    /* 圆心对准结束：云台回到朝下位置，并按区域切换到原料、加工或仓储服务。 */
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
     phase_at = now;
     service_setup_step = 4;
@@ -600,6 +628,12 @@ static void finish_reference_alignment(uint32_t now)
 
 static void poll_reference_alignment(uint32_t now, bool stationary)
 {
+    /* 区域视觉的总调度。步骤含义：
+     *   1 锁定颜色/等 K230 新结果
+     *   2 完成粗移动后回来取图
+     *   3/4 完成精移动并确认
+     *   5 等待片刻后重新取图
+     * 处理原则是“每次只走一个方向”，不要同时纠正 X/Y，避免短距离互相干扰。 */
     if (stationary != true || abs(imu_rate_d10()) > 10) return;
 
 #if RAW_PICK_TRAINING
@@ -874,6 +908,8 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
 
 static void poll_service_color_vision(uint32_t now, bool stationary)
 {
+    /* 加工/仓储区找指定颜色：先取稳定结果，再沿误差较大的轴移动，
+     * 最多做有限次修正；车辆停稳后若仍未进入容差范围就报错。 */
     if (!stationary || abs(imu_rate_d10()) > 10) return;
     if (motion_busy()) {
         vision_step = 3;
@@ -988,6 +1024,11 @@ static bool begin_slot_move(uint8_t target, uint32_t now)
 #if !RAW_PICK_TRAINING
 static void raw_service_poll(uint32_t now, bool stationary)
 {
+    /* 完整比赛模式的原料区流程。每抓一个材料都按 service_item 前进：
+     *   0 准备姿态 -> 1 下降前等待 -> 2 丝杆下降 50 mm
+     *   3 用 K230 找任务颜色并判断能否夹 -> 4 夹爪关闭
+     *   5-10 抬升、换向、把材料放到车内，载物台转下一格
+     *  11 三个材料完成，回到路线。 */
     (void)stationary;
     k230_sample_t sample;
     char command[5] = {'T', 'R', 'A', (char)('0' + item_color()), 0};
@@ -1119,6 +1160,9 @@ static void raw_service_poll(uint32_t now, bool stationary)
 #if RAW_PICK_TRAINING
 static void raw_training_service_poll(uint32_t now, bool stationary)
 {
+    /* 单次原料训练只做一遍：
+     *   准备载物台/夹爪/云台 -> 下降 50 mm -> TRA1 确认红色
+     *   -> 夹爪 110° 关到 12.5° -> 等稳定 -> DONE。 */
     (void)stationary;
     k230_sample_t sample;
 
@@ -1238,6 +1282,9 @@ static void raw_training_service_poll(uint32_t now, bool stationary)
 
 static void process_place_poll(uint32_t now, bool stationary)
 {
+    /* 加工区前半段：先把车上的材料放到指定加工槽。
+     * 车辆先横移到目标槽，再下降 10 mm 夹住材料，抬升并转到放置方向，
+     * 最后下降到槽位、松开夹爪。 */
     const uint8_t target = process_target_slot();
     switch (service_step) {
     case 0: {
@@ -1332,6 +1379,8 @@ static void process_place_poll(uint32_t now, bool stationary)
 
 static void process_pick_poll(uint32_t now, bool stationary)
 {
+    /* 加工完成后从加工槽取料，放回车载转盘。
+     * 这里会先用 TRA 对准指定颜色，再下降夹取并回到车载姿态。 */
     const uint8_t target = process_target_slot();
     switch (service_step) {
     case 0: {
@@ -1427,12 +1476,15 @@ static void process_pick_poll(uint32_t now, bool stationary)
 
 static void process_service_poll(uint32_t now, bool stationary)
 {
+    /* 加工区包含“放进去”和“再拿出来”两段，用 process_stage 区分。 */
     if (process_stage == PROCESS_PLACE) process_place_poll(now, stationary);
     else process_pick_poll(now, stationary);
 }
 
 static void store_service_poll(uint32_t now, bool stationary)
 {
+    /* 仓储区分两种批次：第一批按固定高度放下，第二批要考虑已有材料的
+     * 堆叠高度，下降距离会少 STACK_CLEARANCE_MM。 */
     const uint8_t target = store_target_slot();
     const int32_t drop_mm = service_batch == 0U ? PROCESS_SLOT_DROP_MM :
                             PROCESS_SLOT_DROP_MM - STACK_CLEARANCE_MM;
@@ -1535,6 +1587,7 @@ static void store_service_poll(uint32_t now, bool stationary)
 
 static void service_poll(uint32_t now, bool stationary)
 {
+    /* 当前服务区只需要执行一种类型；每次只调用对应子状态机，避免并发控制。 */
     if (elapsed(now, service_started, SERVICE_TIMEOUT_MS)) {
         mission_abort("SERVICE_TIMEOUT", now);
         return;
@@ -1551,6 +1604,7 @@ static void service_poll(uint32_t now, bool stationary)
 
 static void finish_service(mission_area_t finished, uint32_t now)
 {
+    /* 服务完成后关闭补光。完整模式从 resume_leg 继续路线；训练模式直接结束。 */
     log_printf("[MISSION] service complete area=%u\r\n", (unsigned)finished);
     camera_light_on = false;
     service_kind = SERVICE_NONE;
@@ -1571,12 +1625,15 @@ static void finish_service(mission_area_t finished, uint32_t now)
 
 static void begin_final_pose(uint32_t now)
 {
+    /* 第二圈结束后的收尾入口：先回缩丝杆，再统一收舵机和停车。 */
     final_stepper_started = false;
     set_phase(PHASE_FINAL_STEPPER, now);
 }
 
 static void start_qr_scan(uint32_t now)
 {
+    /* 正式比赛只允许一个扫码窗口。开始前 competition_scan() 会清掉旧 UART
+     * 数据，ADL615H 的下一行合法任务码才算本次扫码结果。 */
     competition_cancel();
     if (!competition_scan()) {
         mission_abort("QR_BUSY", now);
@@ -1588,6 +1645,11 @@ static void start_qr_scan(uint32_t now)
 
 static void route_leg_finished(uint32_t now)
 {
+    /* 普通路线每完成一段都会进入这里。先判断有没有特殊地点需要插入
+     * 扫码、区域视觉或服务动作；没有特殊动作就继续下一段。 */
+    /* 特殊路点会暂停连续路线并插入服务动作：
+     * leg 4=原料区，leg 9=加工区，leg 12=仓储区。服务完成后从 resume_leg
+     * 继续。第一圈 leg 20 回到起点开始第二圈，第二圈 leg 20 进入回收姿态。 */
     if (route_cycle == 0U && start_zone == 1U && route_leg == 1U) {
 #if QR_SCAN_ENABLED
         motion_route_move_at(0, QR_SHIFT_MM, planned_heading_deg);
@@ -1652,6 +1714,8 @@ static void route_leg_finished(uint32_t now)
 
 static void poll_route(uint32_t now, bool stationary)
 {
+    /* 行驶阶段只在 motion 已经停车、车身确实静止后检查是否到点。
+     * 直线同时监控航向，角度偏太多立即报故障，避免越走越远。 */
     const uint32_t timeout = is_turn(leg_action(route_leg)) ? 32000U : 20000U;
     if (elapsed(now, leg_started, timeout)) {
         mission_abort("ROUTE_TIMEOUT", now);
@@ -1674,6 +1738,7 @@ static void poll_route(uint32_t now, bool stationary)
 
 static bool qr_shift_complete(void)
 {
+    /* 扫码横移是 ±100 mm，允许 15 mm 的停位误差。 */
     if (motion_busy()) return false;
     bool recorded = false;
     int32_t distance = 0;
@@ -1683,6 +1748,7 @@ static bool qr_shift_complete(void)
 
 static bool auxiliary_move_complete(void)
 {
+    /* 区域附近的 50 mm 辅助移动使用同一套距离容差检查。 */
     if (motion_busy()) return false;
     bool recorded = false;
     int32_t distance = 0;
@@ -1692,6 +1758,7 @@ static bool auxiliary_move_complete(void)
 
 static void poll_qr_shift(uint32_t now, bool stationary, bool left)
 {
+    /* 左移到扫码位后只负责开窗口；右移回路线后直接开始第 3 段。 */
     if (elapsed(now, leg_started, SLOT_MOVE_TIMEOUT_MS)) {
         mission_abort(left ? "QR_LEFT_TIMEOUT" : "QR_RIGHT_TIMEOUT", now);
         return;
@@ -1706,6 +1773,10 @@ static void poll_qr_shift(uint32_t now, bool stationary, bool left)
 
 static void poll_qr(uint32_t now)
 {
+    /* 扫码窗口还在等待就继续等；已经拿到合法码就写入任务并右移 100 mm。
+     * 若窗口超时，最多重试 5 次，并且暂时复位 ESP32 清除异常状态。 */
+    /* ADL615H 在扫码窗口内把完整任务码送入 competition_receive。
+     * 收到任务后右移 100 mm 回路线；超时则复位扫码通道并重试。 */
     if (competition_scan_pending()) return;
     task_code_t scanned;
     if (competition_get_task(&scanned)) {
@@ -1732,6 +1803,8 @@ static void poll_qr(uint32_t now)
 
 static void restart_initial_pose(uint32_t now)
 {
+    /* 启动识别失败或安全条件未通过时，回到“云台朝下、灯亮”的等待状态，
+     * 不直接放行路线。 */
     log_printf("[MISSION] restarting initial pose\r\n");
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
     camera_light_on = true;
@@ -1740,19 +1813,25 @@ static void restart_initial_pose(uint32_t now)
 
 static void start_button_cycle(uint32_t now)
 {
+    /* 第一次按下 PE2：记录启动请求，云台立即到 180°、载物台到 0°并点亮补光。 */
+    /* PE2 启动入口：清掉旧任务状态，云台立即到 180°，同时把载物台重发到 0°，
+     * 避免舵机电源晚于上电初始化接通时载物台仍停在旧位置。丝杆保持当前
+     * 高度，云台稳定后直接由 K230 识别启停区。 */
     start_requested = true;
     button_released_at = 0;
     qr_reset_count = 0;
-    boot_stepper_attempts = 0;
     competition_cancel();
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
+    servo_set_angle(SERVO_STAGE, START_STAGE_DEG);
     camera_light_on = true;
     set_phase(PHASE_START_GIMBAL_WAIT, now);
-    log_printf("[MISSION] start pressed, gimbal=180\r\n");
+    log_printf("[MISSION] start pressed, gimbal=180 stage=0\r\n");
 }
 
 static void poll_boot(uint32_t now)
 {
+    /* 上电舵机只做两个动作：先夹爪 110°，再载物台 0°。
+     * 两个动作之间隔 500 ms；云台和丝杆故意留到 PE2 后再动。 */
     switch (phase) {
     case PHASE_BOOT_SERVO:
         boot_servo_step = 1;
@@ -1777,45 +1856,15 @@ static void poll_boot(uint32_t now)
 
 static void poll_start(uint32_t now, bool stationary)
 {
+    /* PE2 启动状态机，顺序固定：
+     *   云台稳定 -> K230 找启停区
+     *   -> 等待按钮松开 1 秒 -> 安全检查 -> 开始路线。
+     * 启动过程不再移动丝杆，保持操作人员预先调整并记忆的当前高度。
+     * 启动区 1/2 的区别只影响路线表中的方向和距离。 */
     switch (phase) {
     case PHASE_START_GIMBAL_WAIT:
         if (!elapsed(now, phase_at, START_GIMBAL_SETTLE_MS)) return;
         if (!stationary || abs(imu_rate_d10()) > 10) return;
-        set_phase(PHASE_START_STEPPER, now);
-        return;
-    case PHASE_START_STEPPER:
-        if (!stepper_ready()) {
-            if (elapsed(now, phase_at, 1000U)) {
-                stepper_reset();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_prepare_camera()) {
-            if (elapsed(now, phase_at, 1000U)) phase_at = now;
-            return;
-        }
-        if (++boot_stepper_attempts > 5U) {
-            mission_abort("HEIGHT_UNSET", now);
-            return;
-        }
-        set_phase(PHASE_START_STEPPER_WAIT, now);
-        return;
-    case PHASE_START_STEPPER_WAIT:
-        if (stepper_busy()) {
-            if (elapsed(now, phase_at, STEPPER_TIMEOUT_MS)) {
-                stepper_stop();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_camera_ready()) {
-            if (elapsed(now, phase_at, 2000U)) {
-                stepper_reset();
-                set_phase(PHASE_START_STEPPER, now);
-            }
-            return;
-        }
 #if RAW_PICK_TRAINING
         start_reference_alignment(AREA_RAW_1, now);
 #else
@@ -1895,6 +1944,8 @@ static void poll_start(uint32_t now, bool stationary)
 
 static void poll_final(uint32_t now)
 {
+    /* 收尾：丝杆找相机高度，云台/载物台/夹爪依次回安全姿态，
+     * 最后关灯并停车。 */
     switch (phase) {
     case PHASE_FINAL_STEPPER:
         if (!final_stepper_started) {
@@ -1957,6 +2008,7 @@ static void poll_final(uint32_t now)
 
 void mission_init(uint32_t now)
 {
+    /* 上电只初始化夹爪与载物台，云台和丝杆保持不动等待 PE2。 */
     phase = PHASE_BOOT_SERVO;
     area = AREA_NONE;
     service_kind = SERVICE_NONE;
@@ -1985,7 +2037,6 @@ void mission_init(uint32_t now)
     vision_step = 0;
     vision_moves = 0;
     qr_reset_count = 0;
-    boot_stepper_attempts = 0;
     planned_heading_deg = 0;
     target_distance_mm = 0;
     nudge_target_mm = 0;
@@ -2011,13 +2062,12 @@ void mission_init(uint32_t now)
 
 void mission_poll(uint32_t now, bool stationary)
 {
+    /* 非阻塞总状态机：每个控制周期只推进一步，不在这里等待硬件完成。 */
     switch (phase) {
     case PHASE_BOOT_SERVO:
     case PHASE_BOOT_SERVO_WAIT:
         poll_boot(now);
         return;
-    case PHASE_START_STEPPER:
-    case PHASE_START_STEPPER_WAIT:
     case PHASE_START_GIMBAL_WAIT:
     case PHASE_START_ZONE:
     case PHASE_START_ZONE_WAIT:
@@ -2077,6 +2127,10 @@ void mission_poll(uint32_t now, bool stationary)
 
 void mission_button_poll(uint32_t now, bool pressed, bool stationary)
 {
+    /* PE2 是低电平按下。这里做 30 ms 消抖：
+     *   IDLE + 新按下 -> 开始任务
+     *   任务运行中再次按下 -> 立即停车并锁存安全故障
+     *   上电时一直按着不会误启动，必须先松开再重新按。 */
     static uint32_t changed_at;
     if (pressed != button_raw_down) {
         button_raw_down = pressed;
@@ -2130,9 +2184,9 @@ bool mission_button_ready(bool stationary)
 
 void mission_report(uint32_t now)
 {
+    /* 控制台 `mission` 命令打印的摘要。故障、区域、路线段和视觉步骤都能在这里看到。 */
     static const char *const names[] = {
-        "BOOT_SERVO", "BOOT_SERVO_WAIT", "IDLE", "START_STEPPER",
-        "START_STEPPER_WAIT", "START_GIMBAL_WAIT",
+        "BOOT_SERVO", "BOOT_SERVO_WAIT", "IDLE", "START_GIMBAL_WAIT",
         "START_ZONE", "START_ZONE_WAIT", "START_SAFETY", "ROUTE", "NUDGE",
         "QR_LEFT", "QR_WAIT", "QR_RIGHT", "QR_RESET_LOW", "QR_RESET_WAIT",
         "ALIGN", "SERVICE", "SERVICE_ALIGN", "FINAL_STEPPER", "FINAL_SERVO",

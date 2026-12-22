@@ -19,8 +19,8 @@
 #include "stepper.h"
 #include "uart.h"
 
-static uint32_t now, ticket;
-static unsigned scans, lifts, servo_count;
+static uint32_t now;
+static unsigned lifts, servo_count;
 static bool online, height, low, moving_lift;
 static int32_t counts[4];
 static int16_t vx, vy;
@@ -93,12 +93,6 @@ void log_printf(const char *format, ...)
     va_start(args, format);
     vsnprintf(report, sizeof report, format, args);
     va_end(args);
-    if (!strncmp(report, "\r\n@SCAN ", 8)) {
-        assert(!motion_busy() && !vx && !vy && !stage_light() && !low);
-        report[16] = 0;
-        assert(scan_request_parse(report + 2, &ticket));
-        ++scans;
-    }
 }
 
 static void tick(unsigned dt, bool pressed)
@@ -112,12 +106,12 @@ static void tick(unsigned dt, bool pressed)
 static void boot(void)
 {
     now = UINT32_MAX - 1500;
-    servo_count = scans = lifts = 0;
+    servo_count = lifts = 0;
     height = moving_lift = false;
     online = true;
     imu.quiet_ms = 500;
     camera[0] = 0;
-    rx[CONSOLE_UART] = rx[K230_UART] = "";
+    rx[CONSOLE_UART] = rx[K230_UART] = rx[SCAN_UART] = "";
     motion_init();
     motion_set_cal(50, 50, 14);
     k230_init();
@@ -190,12 +184,12 @@ static void move(int x, int y)
         motion_update(50);
         tick(50, false);
     }
-    assert(!vx && !vy && !scans);
+    assert(!vx && !vy);
     for (int i = 0; i < 6; ++i) {
         motion_update(50);
         tick(50, false);
     }
-    assert(stage_phase() == SETTLE && !scans);
+    assert(stage_phase() == SETTLE);
     tick(200, false);
 }
 
@@ -205,25 +199,23 @@ static void reach_scan(void)
     move(0, 150);
     move(-1040, 0);
     move(0, 100);
-    assert(scans == 1 && stage_phase() == READ_QR);
+    assert(stage_phase() == READ_QR);
 }
 
-static void reply(uint32_t id, bool corrupt)
+static void reply(const char *code)
 {
-    char packet[36];
-    assert(scan_reply_format(packet, id, "132+231+213+132"));
-    if (corrupt) packet[32] = packet[32] == '0' ? '1' : '0';
-    strcat(packet, "\r\n");
-    rx[CONSOLE_UART] = packet;
+    static char packet[32];
+    snprintf(packet, sizeof packet, "%s\r\n", code);
+    rx[SCAN_UART] = packet;
     tick(10, false);
-    rx[CONSOLE_UART] = "";
+    rx[SCAN_UART] = "";
 }
 
 int main(void)
 {
     task_code_t task;
     reach_zone("LEFT");
-    assert(stage_phase() == ZONE2_STOP && !scans && !motion_busy() && strstr(report,"zone=2"));
+    assert(stage_phase() == ZONE2_STOP && !motion_busy() && strstr(report,"zone=2"));
     reach_zone("UNKNOWN");
     assert(stage_phase() == FAILED && !motion_busy());
     reach_zone("RIGHT");
@@ -232,39 +224,40 @@ int main(void)
     assert(stage_phase() == FAILED && !motion_busy());
 
     reach_scan();
-    uint32_t first = ticket;
-    tick(2000, false);
-    assert(scans == 2 && ticket == first);
-    reply(ticket, true);
-    reply(ticket+1, false);
+    reply("123+123");
     assert(stage_phase() == READ_QR && !competition_get_task(&task));
-    tick(7979, false);
+    reply("132+231+213+132");
+    assert(stage_phase() == QR_READY && competition_get_task(&task));
+    assert(task.batch[0][0].store_slot == 2 && task.batch[1][0].store_slot == 1);
+
+    reach_scan();
+    tick(29999, false);
     assert(stage_phase() == READ_QR);
     tick(1, false);
     assert(low && stage_phase() == RESET_LOW);
     tick(120, false);
     assert(!low);
     tick(1200, false);
-    assert(ticket != first && stage_phase() == READ_QR);
-    reply(first, false);
     assert(stage_phase() == READ_QR);
-    reply(ticket, false);
+    reply("132+231+213+132");
     assert(stage_phase() == QR_READY && competition_get_task(&task));
-    assert(task.batch[0][0].store_slot == 2 && task.batch[1][0].store_slot == 1);
     rx[CONSOLE_UART] = "r11 auto\nG f 950\nqr\n";
     tick(50000, false);
     assert(strstr(report, "batch=2") && !motion_busy() && stage_phase() == QR_READY);
+
     reach_scan();
-    tick(10000, false);
+    tick(29999, false);
+    assert(!low);
+    tick(1, false);
     assert(low);
     rx[CONSOLE_UART] = "S\n";
     tick(1, false);
     assert(!low && stage_phase() == FAILED);
-    reply(ticket, false);
+    reply("132+231+213+132");
     assert(!competition_get_task(&task));
     reach_zone("RIGHT");
     tick(1,true);
     tick(30,true);
     assert(stage_phase() == FAILED && !motion_busy());
-    puts("PASS: stage1 boot, PE2 lift, tagged K230, zone 2 stop, 3 measured moves, 10 s QR retry/CRC/stop/readback");
+    puts("PASS: stage1 boot, PE2 lift, tagged K230, zone 2 stop, ADL615H scan timeout and task ingest");
 }

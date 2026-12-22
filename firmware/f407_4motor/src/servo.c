@@ -16,6 +16,8 @@ bool servo_limits_valid(const servo_limits_t *p)
 void servo_init(void)
 {
     servo_pwm_init();
+    /* 初始化时先把三路脉冲清零，避免上电瞬间舵机乱跳。
+     * 正式姿态由任务状态机随后一条一条下发。 */
     for (unsigned i = 0; i < SERVO_COUNT; i++) {
         g_servo_angle[i] = SERVO_ANGLE_MAX / 2;
         servo_release(i);
@@ -34,6 +36,8 @@ void servo_release(uint8_t idx)
 
 void servo_set_angle(uint8_t idx, int16_t angle)
 {
+    /* 把 0..180° 按 Flash 中每路的最小/最大脉宽换算成 PWM 高电平时间。
+     * 例如默认 500..2500 us 时，90°就是 1500 us。 */
     if (idx >= SERVO_COUNT) return;
     servo_ramp_cancel();
     if (angle < 0) angle = 0;
@@ -48,6 +52,7 @@ void servo_set_angle(uint8_t idx, int16_t angle)
 
 void servo_set_angle10(uint8_t idx, int16_t angle10)
 {
+    /* 需要 12.5°这类非整数角度时使用十分之一度，125 就表示 12.5°。 */
     if (idx >= SERVO_COUNT) return;
     servo_ramp_cancel();
     if (angle10 < 0) angle10 = 0;

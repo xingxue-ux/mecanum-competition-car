@@ -5,9 +5,11 @@
 bool task_parse(const char *s, size_t len, task_code_t *out)
 {
     if (!s || len != TASK_LENGTH) return false;
+    const char separator = s[3];
+    if (separator != '+' && separator != '-') return false;
     for (unsigned g=0; g<4; g++) {
         unsigned seen = 0;
-        if (g && s[g*4-1] != '+') return false;
+        if (g && s[g*4-1] != separator) return false;
         for (unsigned i=0; i<3; i++) {
             char c = s[g*4+i];
             if (c<'1' || c>'3') return false;

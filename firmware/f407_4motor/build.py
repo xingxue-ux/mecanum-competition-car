@@ -13,7 +13,7 @@ CFLAGS = CPU + [
     "-Isrc", "-Icmsis/device", "-Icmsis/core",
 ]
 STAGE_DRIVERS = """chassis clock competition config encoder esp_reset imu imu_mount
-inertial k230 log motion motor panel profile servo servo_pwm speed_ctrl stepper
+inertial k230 log motion motor panel pca9685 profile scanner servo servo_pwm speed_ctrl stepper
 syscalls task_code uart""".split()
 
 

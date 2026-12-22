@@ -49,10 +49,12 @@ static int32_t pending_left, pending_forward;
 static char camera_command[128];
 static const char *camera_rx;
 static unsigned yolo_requests;
-static unsigned scan_requests;
-static uint32_t scan_ticket;
 void uart_init(uart_id_t id, uint32_t baud) { assert(id == K230_UART && baud == 115200); }
-void uart_rx_clear(uart_id_t id) { assert(id == K230_UART); camera_rx = ""; }
+void uart_rx_clear(uart_id_t id)
+{
+    assert(id == K230_UART || id == SCAN_UART);
+    if (id == K230_UART) camera_rx = "";
+}
 uint32_t uart_rx_last_tick(uart_id_t id) { assert(id == K230_UART); return now; }
 uint32_t uart_rx_drop_count(uart_id_t id) { assert(id == K230_UART); return 0; }
 bool uart_read_byte(uart_id_t id, uint8_t *out)
@@ -94,13 +96,6 @@ void log_printf(const char *fmt, ...)
     va_start(args,fmt);
     vsnprintf(report,sizeof report,fmt,args);
     va_end(args);
-    if (!strncmp(report, "\r\n@SCAN ", 8)) {
-        assert(!motion_busy() && !vx && !vy && !wz);
-        assert(strlen(report) == 18 && !strcmp(report + 16, "\r\n"));
-        report[16] = 0;
-        assert(scan_request_parse(report + 2, &scan_ticket));
-        ++scan_requests;
-    }
 }
 
 const inertial_t *imu_data(void) {return &mock;}
@@ -119,7 +114,6 @@ static void reset(void)
     camera_rx = "";
     camera_command[0] = 0;
     yolo_requests = 0;
-    scan_requests = 0;
     k230_init();
     camera_reply("READY\n");
     memset(mock_wheel_rpm, 0, sizeof mock_wheel_rpm);
@@ -711,9 +705,7 @@ static void finish_scan_shift(route_stop_t stop_at)
     task_code_t task;
     assert(competition_scan_pending() && !competition_get_task(&task));
     if (stop_at == AT_QR) return;
-    char reply[34];
-    assert(scan_reply_format(reply, scan_ticket, task_example));
-    competition_receive(reply);
+    competition_receive(task_example);
     route11_poll(now,true);
     finish_scan_return();
     assert(competition_get_task(&task));
@@ -785,7 +777,6 @@ static void run_zone_route(unsigned zone, route_stop_t stop_at)
         if (zone == 1U && i == 1U) {
             finish_scan_shift(stop_at);
             if (stop_at == AT_QR) return;
-            assert(scan_requests == 1);
             continue;
         }
         for (int j=0; j<20 && motion_busy(); ++j) route_tick(0,0,0);
@@ -804,7 +795,6 @@ static void run_zone_route(unsigned zone, route_stop_t stop_at)
             if (stop_at == AT_CIRCLE) return;
             check_center();
         } else assert(!motion_busy() && !vx && !vy && !wz);
-        assert(scan_requests == (zone == 1 && i >= 1 ? 1U : 0U));
         if (zone == 2) assert(yolo_requests == 0);
         if (i==20) break;
         assert(route11_active());
@@ -837,42 +827,30 @@ static void run_zone_route(unsigned zone, route_stop_t stop_at)
 
 static void test_scan_stop(void)
 {
-    char reply[34];
-    uint32_t first_ticket;
     task_code_t task;
     run_zone_route(1, AT_QR);
-    first_ticket = scan_ticket;
-    assert(scan_reply_format(reply, scan_ticket + 1, task_example));
-    competition_receive(reply);
-    assert(scan_reply_format(reply, scan_ticket, task_example));
-    reply[13] = '2';
-    reply[15] = '1';
-    competition_receive(reply);
+    competition_receive("123+123");
     now += 2400;
     route11_poll(now,true);
-    assert(!motion_busy() && competition_scan_pending() && scan_requests == 2);
-    assert(scan_ticket == first_ticket);
-    assert(scan_reply_format(reply, scan_ticket, task_example));
-    competition_receive(reply);
+    assert(!motion_busy() && competition_scan_pending());
+    competition_receive(task_example);
     route11_poll(now,true);
     assert(strstr(report,"#R11,SHIFT_R,2,22,RIGHT,mm,100,"));
     finish_scan_return();
     assert(strstr(report,"#R11,RUN,3,22,FORWARD,mm,950,"));
 
     run_zone_route(1, AT_QR);
-    assert(scan_reply_format(reply, scan_ticket, task_example));
-    now += 20100;
+    now += 30001;
     route11_poll(now,true);
     assert(!route11_active() && !motion_busy() && strstr(report,"QR_TIMEOUT"));
-    competition_receive(reply);
+    competition_receive(task_example);
     assert(!competition_get_task(&task));
 
     run_zone_route(1, AT_QR);
-    assert(scan_reply_format(reply, scan_ticket, task_example));
     route11_abort("STOP",now);
-    competition_receive(reply);
+    competition_receive(task_example);
     assert(!route11_active() && !motion_busy() && !competition_get_task(&task));
-    puts("PASS: route 1 QR delay, wrong ticket, CRC, timeout, STOP and late reply");
+    puts("PASS: route 1 ADL615H invalid input, timeout, STOP and late reply");
 }
 
 static void button_level(bool pressed, uint32_t ms)

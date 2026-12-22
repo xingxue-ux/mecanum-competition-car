@@ -18,6 +18,7 @@
 #include "config.h"
 #include "stepper.h"
 #include "servo.h"
+#include "servo_pwm.h"
 #include "k230.h"
 #include "competition.h"
 #include "console.h"
@@ -563,6 +564,8 @@ static void stepper_command(char *args)
 static void servo_status(void)
 {
     static const char *const names[] = {"云台", "载物台", "夹爪"};
+    echo(servo_pwm_uses_pca9685() ? "[SERVO] PCA9685 0x40\r\n"
+                                  : "[SERVO] direct PWM\r\n");
     const cfg_t *config = config_get();
     for (unsigned i = 0; i < SERVO_COUNT; i++) {
         const servo_limits_t *limits = &config->servo[i];

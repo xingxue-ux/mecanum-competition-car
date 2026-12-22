@@ -119,6 +119,11 @@ bool stepper_prepare_camera(void)
     fake_stepper_camera_ready = true;
     return true;
 }
+bool stepper_prepare_camera_from_saved(void)
+{
+    fake_stepper_camera_ready = true;
+    return true;
+}
 bool stepper_camera_ready(void) { return fake_stepper_camera_ready; }
 
 bool k230_request(const char *command)
@@ -474,9 +479,10 @@ static void test_route_leg3_is_920_mm(void)
 }
 
 #if RAW_PICK_TRAINING
-static void test_raw_training_resets_camera_height_before_alignment(void)
+static void test_raw_training_skips_camera_height_before_alignment(void)
 {
     reset_fixture();
+    fake_stepper_camera_ready = false;
     phase = PHASE_START_GIMBAL_WAIT;
     phase_at = 0;
 
@@ -485,17 +491,10 @@ static void test_raw_training_resets_camera_height_before_alignment(void)
     assert(k230_request_count == 0);
 
     poll_start(START_GIMBAL_SETTLE_MS, true);
-    assert(phase == PHASE_START_STEPPER);
-    assert(k230_request_count == 0);
-    assert(center_move_count == 0);
-
-    poll_start(START_GIMBAL_SETTLE_MS + 1U, true);
-    assert(phase == PHASE_START_STEPPER_WAIT);
-    assert(fake_stepper_camera_ready);
-
-    poll_start(START_GIMBAL_SETTLE_MS + 2U, true);
     assert(phase == PHASE_ROUTE_ALIGN);
     assert(k230_request_count == 1);
+    assert(center_move_count == 0);
+    assert(stepper_move_count == 0);
 }
 
 static void test_raw_training_waits_indefinitely_for_first_target(void)
@@ -641,19 +640,28 @@ static void test_button_presses_gimbal_180_first(void)
     assert(fake_gimbal_angle == START_GIMBAL_DEG);
     assert(fake_stepper_move == 0);
     assert(camera_light_on);
-    assert(fake_stage_angle == -1);
+    assert(fake_stage_angle == START_STAGE_DEG);
     assert(fake_gripper_angle == -1);
 
     poll_start(phase_at + START_GIMBAL_SETTLE_MS - 1U, true);
     assert(phase == PHASE_START_GIMBAL_WAIT);
     poll_start(phase_at + START_GIMBAL_SETTLE_MS, true);
-    assert(phase == PHASE_START_STEPPER);
+#if RAW_PICK_TRAINING
+    assert(phase == PHASE_ROUTE_ALIGN);
+    assert(k230_request_count == 1);
+#else
+    assert(phase == PHASE_START_ZONE);
+#endif
     assert(camera_light_on);
-    assert(fake_stage_angle == -1);
+    assert(fake_stage_angle == START_STAGE_DEG);
     assert(fake_gripper_angle == -1);
+    assert(stepper_move_count == 0);
 
+#if !RAW_PICK_TRAINING
     poll_start(phase_at + 1U, true);
-    assert(phase == PHASE_START_STEPPER_WAIT);
+    assert(phase == PHASE_START_ZONE_WAIT);
+    assert(stepper_move_count == 0);
+#endif
 }
 
 static void test_power_on_support_pose_defers_gimbal_and_stepper(void)
@@ -692,6 +700,7 @@ static void test_power_on_support_pose_defers_gimbal_and_stepper(void)
 static void test_start_delay_and_route_launch(void)
 {
     reset_fixture();
+    fake_stepper_camera_ready = false;
     phase = PHASE_START_SAFETY;
     button_down = false;
     button_released_at = 100;
@@ -839,7 +848,7 @@ int main(void)
     test_qr_bypass_joins_post_scan_route();
 #endif
 #if RAW_PICK_TRAINING
-    test_raw_training_resets_camera_height_before_alignment();
+    test_raw_training_skips_camera_height_before_alignment();
     test_raw_training_waits_indefinitely_for_first_target();
     test_raw_training_down_then_red_grabs_to_12_5();
 #endif

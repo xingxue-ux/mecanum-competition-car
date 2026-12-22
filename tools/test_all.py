@@ -12,7 +12,7 @@ SUITES = {
     "mission": (),
     "mission_raw_training": ("task_code",),
     "stage1": ("../stage1/stage", "../stage1/serial", "motion", "profile",
-               "k230", "competition", "task_code"),
+               "k230", "competition", "scanner", "task_code"),
     "imu_mount": ("imu_mount",),
     "teach": ("teach",),
     "inertial": ("inertial",),

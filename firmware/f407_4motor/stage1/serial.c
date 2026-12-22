@@ -2,6 +2,7 @@
 #include "stage.h"
 #include "clock.h"
 #include "competition.h"
+#include "scanner.h"
 #include "uart.h"
 #include <string.h>
 
@@ -15,8 +16,7 @@ void stage_serial_init(void)
     used = 0;
     discard = false;
     drops = uart_rx_drop_count(CONSOLE_UART);
-    /* ADL615H scan engine: TTL-232, 9600 8N1. */
-    uart_init(SCAN_UART, 9600U);
+    scanner_init();
 }
 
 static void receive_line(void)
@@ -34,32 +34,11 @@ static void receive_line(void)
     }
 }
 
-/* ADL615H: bytes -> line -> competition_receive. CR or LF terminates a line. */
-static void scan_engine_poll(void)
-{
-    static char scan_line[24];
-    static unsigned scan_pos;
-    uint8_t b;
-    for (unsigned i = 0; i < 32 && uart_read_byte(SCAN_UART, &b); ++i) {
-        if (b == '\r' || b == '\n') {
-            if (scan_pos) {
-                scan_line[scan_pos] = 0;
-                competition_receive(scan_line);
-                scan_pos = 0;
-            }
-        } else if (scan_pos < sizeof(scan_line) - 1U) {
-            scan_line[scan_pos++] = (char)b;
-        } else {
-            scan_pos = 0;
-        }
-    }
-}
-
 void stage_serial_poll(void)
 {
     /* ADL615H 连续模式：模块自己一直扫，这里只负责收行。
      * competition_receive 在 waiting=false 之后会拒绝新码，所以收到一张就停。 */
-    scan_engine_poll();
+    scanner_poll();
     uint8_t c;
     for (unsigned i = 0; i < 128 && uart_read_byte(CONSOLE_UART, &c); ++i) {
         uint32_t count = uart_rx_drop_count(CONSOLE_UART);

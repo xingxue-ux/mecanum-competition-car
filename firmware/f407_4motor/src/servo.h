@@ -6,8 +6,9 @@
  *   2 = stage servo     PB9 / TIM11_CH1
  *   3 = gripper servo   PB14 / TIM12_CH1
  *
- * All outputs use a 50 Hz PWM frame with a 1 us timer tick.  These pins are
- * not used by the existing motor, encoder, USART or BLE wiring.
+ * The PCA9685 channel mapping is CH0=stage, CH1=gimbal, CH2=gripper.
+ * If no board is detected, the direct PWM pins remain available as a fallback.
+ * Both paths use a 50 Hz PWM frame.
  */
 #ifndef SERVO_H
 #define SERVO_H

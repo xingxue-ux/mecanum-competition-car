@@ -14,7 +14,11 @@ uint32_t millis(void) { return tick; }
 uint32_t uart_rx_last_tick(uart_id_t id) { assert(id==UART_ID_USART3); return rx_time; }
 uint32_t uart_rx_drop_count(uart_id_t id) { assert(id==UART_ID_USART3); return drops; }
 void uart_init(uart_id_t id,uint32_t baud) { assert(id==UART_ID_USART3 && baud==115200); }
-void uart_rx_clear(uart_id_t id) { assert(id==UART_ID_USART3); input=""; }
+void uart_rx_clear(uart_id_t id)
+{
+    assert(id == UART_ID_USART3 || id == UART_ID_USART2);
+    input = "";
+}
 void uart_write_str(uart_id_t id,const char *s)
 {
     assert(id==UART_ID_USART3 && strlen(s)<sizeof(sent));
@@ -195,6 +199,10 @@ static const char *example="132+231+213+132";
 static void test_plan(void)
 {
     const char *orders[]={"123","132","213","231","312","321"};
+    task_code_t plus_task, minus_task;
+    assert(task_parse("132+231+213+132",15,&plus_task));
+    assert(task_parse("132-231-213-132",15,&minus_task));
+    assert(!memcmp(&plus_task,&minus_task,sizeof plus_task));
     for (unsigned n=0;n<1296;n++) {
         char text[16];
         snprintf(text,sizeof(text),"%s+%s+%s+%s",orders[n%6],orders[n/6%6],orders[n/36%6],orders[n/216]);
@@ -222,39 +230,31 @@ static void test_plan(void)
     assert(!task_parse("123+123",7,NULL));
     assert(!task_parse("132+221+213+132",15,NULL));
     assert(!task_parse("123+231/213+132",15,NULL));
+    assert(!task_parse("123+231-213+132",15,NULL));
     assert(!task_parse("123+231+213+13S",15,NULL));
-    puts("PASS: 1296 task codes x 24 actions, including same-color stacking");
+    puts("PASS: 1296 task codes x 24 actions, plus/minus separators and same-color stacking");
 }
 static void test_bridge(void)
 {
     task_code_t task;
-    uint32_t id;
-    assert(!scan_request_parse("> @SCAN 12345678",&id));
+    char packet[34];
+    assert(scan_reply_format(packet,0xabc123,"123-132-231-321"));
+    assert(scan_reply_parse(packet,0xabc123,&task));
+    assert(task.batch[0][0].color==1 && task.batch[0][0].process_slot==1);
     assert(competition_scan() && !competition_scan());
-    logline[16]=0;
-    assert(scan_request_parse(logline+2,&id));
-    char frame[34];
-    assert(scan_reply_format(frame,id+1,example));
-    competition_receive(frame);
     assert(!competition_get_task(&task));
-    assert(scan_reply_format(frame,id,example));
-    frame[13]='2';frame[15]='1'; /* still legal but corrupted CRC */
-    competition_receive(frame);
+    competition_receive("123+123");
     assert(!competition_get_task(&task));
-    assert(scan_reply_format(frame,id,example));
-    competition_receive(frame);
+    competition_receive(example);
     assert(competition_get_task(&task));
     assert(strstr(logline,"color=213 process=132 store=123"));
     competition_preview();
     assert(strstr(logline,"TRAY>STACK c=213 slot=123 TRA2 TRA1 TRA3"));
     assert(competition_scan());
     assert(!competition_get_task(&task));
-    logline[16]=0;
-    assert(scan_request_parse(logline+2,&id));
-    assert(scan_reply_format(frame,id,example));
-    tick+=20100;
-    competition_receive(frame);
+    tick+=30001;
+    competition_receive(example);
     assert(!competition_get_task(&task));
-    puts("PASS: scan ID, CRC, preview, timeout and invalidation");
+    puts("PASS: ADL615H task parsing, preview and scan-window timeout");
 }
 int main(void) { test_plan(); test_bridge(); test_camera(); test_zones(); test_requested_zones(); }

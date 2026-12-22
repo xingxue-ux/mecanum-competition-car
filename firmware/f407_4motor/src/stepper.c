@@ -9,6 +9,9 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Allow slow screw moves and delayed X42S completion replies up to 60 s. */
+#define MOVE_COMPLETION_TIMEOUT_MS 60000U
+
 typedef enum {
     ST_IDLE, ST_CONFIG, ST_LIMIT, ST_VERIFY_LIMIT, ST_STATUS, ST_CURRENT, ST_POSITION, ST_ENABLE,
     ST_MOVE, ST_MONITOR, ST_STOP, ST_DISABLE, ST_CHECK_OFF, ST_LATCHED,
@@ -35,6 +38,7 @@ static uint8_t flags;
 enum { CAMERA_HEIGHT_100 = 27484, COUNTS_MM = 65536, PULSES_MM = 3200,
        CAMERA_TOLERANCE = COUNTS_MM / 2, CAMERA_MAX_MA = 1000 };
 static bool camera_move, camera_ready, tracking_height, segment_done;
+static bool camera_from_saved;
 static int64_t camera_position;
 static int32_t mark_height;
 /* A read-only telemetry frame may be dropped without invalidating motion.
@@ -160,6 +164,8 @@ static void failed_reply(void)
 
 static void save_height(void)
 {
+    /* 标定高度的核心：把“驱动器当前位置”和“它相对 274.84 mm 的修正量”
+     * 一起写进 Flash。以后恢复高度时使用 position + offset。 */
     int64_t offset = camera_position - position;
     if (position < INT32_MIN || position > INT32_MAX ||
         offset < INT32_MIN || offset > INT32_MAX) {
@@ -184,6 +190,8 @@ static void save_height(void)
  * the self-locking screw has not been moved while power was off. */
 static bool prepare_segment(void)
 {
+    /* 丝杆运动前的准备流程。对于相机高度，不再直接猜绝对行程，
+     * 而是从 Flash 读取上次保存的坐标检查点。 */
     lift_checkpoint_t last;
     if (!tracking_height) {
         if (!config_lift_read(&last)) {
@@ -193,7 +201,12 @@ static bool prepare_segment(void)
             }
             return !camera_move;
         }
-        if (llabs(position - last.position) <= CAMERA_TOLERANCE)
+        /* 训练/完整任务启动允许从已知实时位置返回 Flash 中保存的相机高度。
+         * position+offset 是实际目标；当前 position 用于计算剩余相对脉冲。 */
+        if (camera_from_saved) {
+            camera_position = (int64_t)last.position + last.offset;
+            camera_from_saved = false;
+        } else if (llabs(position - last.position) <= CAMERA_TOLERANCE)
             camera_position = (int64_t)last.position + last.offset;
         else if (llabs(position) <= CAMERA_TOLERANCE)
             camera_position = position + last.offset;
@@ -221,7 +234,7 @@ static bool prepare_segment(void)
          * as one command; only the physical stroke bound above limits it. */
         pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
         speed = STEPPER_DEFAULT_RPM;
-        timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
+        timeout_ms = MOVE_COMPLETION_TIMEOUT_MS;
         log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
     }
     if (!tracking_height && !config_lift_write(NULL)) {
@@ -441,7 +454,7 @@ static void reply(const uint8_t *p)
         }
         pulses=(int32_t)rem64;
         if (speed>RESUME_MAX_RPM) speed=RESUME_MAX_RPM;
-        timeout_ms=2000U+(uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+        timeout_ms=MOVE_COMPLETION_TIMEOUT_MS;
         auto_resume_count++;
         fault=NULL;
         running=false;
@@ -497,6 +510,7 @@ void stepper_poll(void)
 void stepper_init(void)
 {
     uart_init(ZDT_UART, BOARD_UART_BAUD);
+    camera_from_saved = false;
     startup_check = true;
     schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
     stepper_poll();
@@ -548,14 +562,27 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
     auto_resume_count = 0U;
     auto_resume_eligible = false;
     recover_attempts = 0U;
-    timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+    timeout_ms = MOVE_COMPLETION_TIMEOUT_MS;
     schedule(ST_CONFIG, 0);
     return true;
 }
 
 bool stepper_prepare_camera(void)
 {
+    /* 保守入口：只有当前位置和保存点足够接近时才直接恢复。 */
+    camera_from_saved = false;
     return begin_move(0, STEPPER_DEFAULT_RPM, true);
+}
+
+bool stepper_prepare_camera_from_saved(void)
+{
+    /* 允许从当前已知位置回到 Flash 保存高度；完整比赛和训练都使用这个入口。 */
+    /* 与普通相机高度恢复的区别：允许当前位置与上次标定点不同，
+     * 但目标仍必须来自带 CRC 的 Flash 检查点。 */
+    camera_from_saved = true;
+    if (begin_move(0, STEPPER_DEFAULT_RPM, true)) return true;
+    camera_from_saved = false;
+    return false;
 }
 
 bool stepper_move(int32_t requested, uint16_t rpm)
@@ -569,6 +596,7 @@ bool stepper_move(int32_t requested, uint16_t rpm)
 void stepper_stop(void)
 {
     camera_move = camera_ready = tracking_height = segment_done = false;
+    camera_from_saved = false;
     running = false;
     auto_resume_eligible = false;
     schedule(ST_STOP, 0);
@@ -576,8 +604,10 @@ void stepper_stop(void)
 
 void stepper_reset(void)
 {
+    /* 清除锁存故障，并重新走 STOP/DISABLE/CHECK_OFF 流程；不会改变物理高度。 */
     if (stepper_busy()) return;
     camera_move = camera_ready = tracking_height = segment_done = false;
+    camera_from_saved = false;
     auto_resume_eligible = false;
     auto_resume_count = 0U;
     reset_requested = true;

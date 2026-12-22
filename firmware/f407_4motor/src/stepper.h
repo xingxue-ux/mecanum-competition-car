@@ -15,6 +15,8 @@ bool stepper_ready(void);
 bool stepper_move(int32_t pulses, uint16_t rpm);
 bool stepper_mark_height(int32_t hundredths_mm);
 bool stepper_prepare_camera(void);
+/** Move to the saved camera height even when the live position differs. */
+bool stepper_prepare_camera_from_saved(void);
 bool stepper_camera_ready(void);
 void stepper_stop(void);
 void stepper_reset(void);
