@@ -71,6 +71,60 @@ static void invalidate_state(inertial_fault_t fault)
     state.last_fault = fault;
 }
 
+/* Fault bookkeeping shared by imu_poll() and imu_restore_saved().
+ *
+ * imu_poll() cannot report a rejected restore on its own: it returns on its
+ * very first line while heading_valid is false, so every counter it owns stays
+ * at zero. The car then refuses to start with nothing in the log and nothing in
+ * imu_health(). Recording here makes that latch countable and visible. */
+static void record_fault(inertial_fault_t fault, uint32_t dt)
+{
+    if (health.first_fault == INERTIAL_FAULT_NONE) {
+        health.first_fault = fault;
+        health.first_fault_ms = millis();
+        health.first_fault_interval_ms = dt;
+        health.first_fault_phase = motion_phase;
+    }
+    health.last_fault = fault;
+    health.last_fault_ms = millis();
+    health.fault_count++;
+    health.recovered = false;
+    had_fault = true;
+    active_fault = fault;
+}
+
+/* Angle between two direction vectors in degrees; NAN if either is degenerate. */
+static float angle_between_deg(const float a[3], const float b[3])
+{
+    const float na = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    const float nb = sqrtf(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]);
+    if (!(na > 1e-6f) || !(nb > 1e-6f)) return NAN;
+    float c = (a[0]*b[0] + a[1]*b[1] + a[2]*b[2]) / (na * nb);
+    if (c > 1.0f) c = 1.0f;
+    if (c < -1.0f) c = -1.0f;
+    return acosf(c) * 57.295780f;
+}
+
+/* Latch a failed restore and say why. This build has no float printf
+ * (newlib-nano without _printf_float), so the angle is printed as 0.1 degree
+ * units split into integer parts. */
+static bool restore_failed(const char *why, float angle_deg)
+{
+    invalidate_state(INERTIAL_FAULT_ATTITUDE);
+    have_mount = false;
+    record_fault(INERTIAL_FAULT_ATTITUDE, 0U);
+    if (isfinite(angle_deg)) {
+        const long a10 = (long)(angle_deg * 10.0f);
+        const long whole = a10 / 10;
+        const long frac = (a10 < 0 ? -a10 : a10) % 10;
+        log_printf("[IMU] 标定恢复失败(%s)，与标定姿态相差 %ld.%ld 度(上限 5.0)\r\n",
+                   why, whole, frac);
+    } else {
+        log_printf("[IMU] 标定恢复失败(%s)\r\n", why);
+    }
+    return false;
+}
+
 /* ---------------- 位操作 ---------------- */
 static inline void scl_hi(void) { GPIOB_ODR |=  (1UL << PIN_SCL); }
 static inline void scl_lo(void) { GPIOB_ODR &= ~(1UL << PIN_SCL); }
@@ -352,11 +406,14 @@ bool imu_restore_saved(void)
     /* Keep the learned forward axis, but re-level it to the surface where the
        car is resting now. Otherwise a small floor change leaks gravity into
        body acceleration and the quiet detector can never engage. */
-    if(!isfinite(mag) || !inertial_relevel(&adjusted,&saved,mean) ||
-       !inertial_restore(&state,&adjusted,mag,bias)) {
-        invalidate_state(INERTIAL_FAULT_ATTITUDE);
-        have_mount=false;
-        return false;
+    if(!isfinite(mag)) {
+        return restore_failed("重力非法", NAN);
+    }
+    if(!inertial_relevel(&adjusted,&saved,mean)) {
+        return restore_failed("姿态超差", angle_between_deg(saved.up,mean));
+    }
+    if(!inertial_restore(&state,&adjusted,mag,bias)) {
+        return restore_failed("参数越界", angle_between_deg(saved.up,mean));
     }
     mount=state.mount;
     have_mount=true;
@@ -455,18 +512,11 @@ void imu_poll(bool neutral) {
     health.sample_count=sample_count;
 
     inertial_fault_t fault=state.last_fault;
-    bool faulted=!state.heading_valid || !state.displacement_valid;
+    /* 只把航向失效当故障上报。本车不用惯性位移（定距靠编码器），
+     * 位移越界只影响 displacement_valid，不应刷"失效"日志干扰排查。 */
+    bool faulted=!state.heading_valid;
     if(faulted && (!had_fault || active_fault!=fault)) {
-        if(health.first_fault==INERTIAL_FAULT_NONE) {
-            health.first_fault=fault;
-            health.first_fault_ms=now;
-            health.first_fault_interval_ms=dt;
-            health.first_fault_phase=motion_phase;
-        }
-        health.last_fault=fault;
-        health.last_fault_ms=now;
-        health.fault_count++;
-        health.recovered=false;
+        record_fault(fault,dt);
         log_printf("[IMU] %s失效，原因=%s 采样=%lums 阶段=%s\r\n",
                    state.heading_valid ? "位移" : "航向", inertial_fault_name(fault),
                    (unsigned long)dt, motion_phase);

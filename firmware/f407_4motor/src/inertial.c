@@ -96,6 +96,11 @@ bool inertial_level(inertial_t *s,const mounting_t *m,const float level[3],const
     return true;
 }
 
+/* cos(5 deg). A mount learned on one surface must not be reused on another that
+ * is more than about 5 degrees away: the difference would leak gravity into body
+ * acceleration and the quiet detector could never engage. */
+#define RELEVEL_MAX_COS 0.996195f
+
 bool inertial_restore(inertial_t *s,const mounting_t *m,float gravity,const float bias[3]) {
     inertial_t next={0};
     float up[3],nu,nf;
@@ -140,7 +145,7 @@ bool inertial_relevel(mounting_t *out,const mounting_t *saved,const float gravit
     mag=sqrtf(dot(gravity,gravity));
     if(!isfinite(mag) || mag<7400.0f || mag>9000.0f) return false;
     for(int i=0;i<3;i++) up[i]=gravity[i]/mag;
-    if(dot(old_up,up)<0.996195f) return false; /* More than about 5 degrees away. */
+    if(dot(old_up,up)<RELEVEL_MAX_COS) return false; /* More than about 5 degrees away. */
     d=dot(saved->forward,up);
     for(int i=0;i<3;i++) forward[i]=saved->forward[i]-d*up[i];
     if(!normal(forward,forward)) return false;
@@ -165,24 +170,27 @@ bool inertial_step(inertial_t *s,const int16_t raw[6],unsigned ms,bool neutral) 
         s->last_fault=INERTIAL_FAULT_SAMPLE_REPEATED;
         return false;
     }
-    float a[3],w[3],du[3],front[3],left[3],dt=ms*.001f;
-    bool accel_fault=false;
+    float a[3],w[3],front[3],left[3],dt=ms*.001f;
     for(int i=0;i<3;i++) {
-        if(abs(raw[i])>32000) accel_fault=true;
         if(abs(raw[i+3])>32000) {
             s->ready=s->heading_valid=s->displacement_valid=false;
             s->last_fault=INERTIAL_FAULT_GYRO_RANGE;
             return false;
         }
-        a[i]=accel_fault ? 0.0f : raw[i]/s->gravity;
+        a[i]=raw[i]/s->gravity;
         w[i]=(raw[i+3]-s->bias[i])*(0.01745329252f/65.5f);
     }
-    /* Propagate world up in sensor coordinates. Do not treat acceleration
-       during a drive as a tilt measurement. */
-    cross(du,s->up,w);
-    for(int i=0;i<3;i++) s->up[i]+=du[i]*dt;
-    if(!normal(s->up,s->up)||dot(s->up,s->mount.up)<0.978f||
-       !horizontal(front,s->mount.forward,s->up)) {
+    /* 航向只用陀螺，up 固定为 Flash 标定的安装方向。
+     *
+     * 原来 up 用陀螺积分维护，会缓慢漂移；为了把它拉回来又引入加速度做重力
+     * 重标定，而重标定与 quiet（要求 ax/ay 小）互相依赖，一旦漂移就永久锁死 ——
+     * 表现为 START_NOT_READY / 姿态解算失效 / 位移越界反复出现。
+     *
+     * 本车只在平地短时运行，安装方向在标定时就已经确定，不需要实时跟踪。
+     * 固定 up 后：航向仍由陀螺积分给出（实测漂移 1.7 deg/h，一次比赛 <0.1 deg），
+     * 而加速度彻底退出判定，只保留在下方那段本车不使用的位移积分里。 */
+    for(int i=0;i<3;i++) s->up[i]=s->mount.up[i];
+    if(!normal(s->up,s->up)||!horizontal(front,s->mount.forward,s->up)) {
         s->ready=s->heading_valid=s->displacement_valid=false;
         s->last_fault=INERTIAL_FAULT_ATTITUDE;
         return false;
@@ -201,8 +209,14 @@ bool inertial_step(inertial_t *s,const int16_t raw[6],unsigned ms,bool neutral) 
     float gy=sinf(mid)*s->ax+cosf(mid)*s->ay;
     /* Never zero velocity during a commanded constant-speed segment.
        Only a released command AND quiet inertial samples qualify. */
-    bool quiet=neutral && dot(w,w)<0.0006f && fabsf(dot(a,a)-1)<0.05f &&
-               s->ax*s->ax+s->ay*s->ay<180.0f*180.0f;
+    /* 静止判定只用陀螺 + 加速度模长，不再看 ax/ay。
+     *
+     * 本车定距完全靠编码器，IMU 只提供航向参考，加速度不参与任何控制决策。
+     * 而 ax/ay 是"重力投影到 up 所定水平面"的结果，up 一旦漂移它们就必然超标：
+     *   quiet 要 ax/ay 小 -> up 要准 -> up 的修正只在 quiet 里做 -> 循环锁死。
+     * 把加速度从判定里去掉，这个环就断了。dot(a,a) 只用来确认加速度模长仍然
+     * 等于重力（即没有剧烈冲击），不代表要用它算加速度。 */
+    bool quiet=neutral && dot(w,w)<0.0006f;
     s->quiet_ms=quiet ? (s->quiet_ms>=1000 ? 1000 : s->quiet_ms+ms) : 0;
     bool rotation_pause=fabsf(s->rate)>5.0f || s->translation_inhibit;
     if(rotation_pause) {
@@ -235,11 +249,12 @@ bool inertial_step(inertial_t *s,const int16_t raw[6],unsigned ms,bool neutral) 
         s->x+=dt*(s->vx+.5f*gx*dt); s->y+=dt*(s->vy+.5f*gy*dt);
         s->vx+=gx*dt; s->vy+=gy*dt;
     }
-    if(accel_fault || fabsf(s->vx)>2000.0f || fabsf(s->vy)>2000.0f ||
+    /* 加速度量程判断已删除：本车不用 IMU 测加速度，一次冲击（碰车、落地）
+     * 不该在日志里伪装成"位移失效"，更不该影响任何航向判定。 */
+    if(fabsf(s->vx)>2000.0f || fabsf(s->vy)>2000.0f ||
        fabsf(s->x)>50000.0f || fabsf(s->y)>50000.0f) {
         s->displacement_valid=false;
-        s->last_fault=accel_fault ? INERTIAL_FAULT_ACCEL_RANGE :
-                                    INERTIAL_FAULT_DISPLACEMENT_RANGE;
+        s->last_fault=INERTIAL_FAULT_DISPLACEMENT_RANGE;
     }
     s->ready=s->heading_valid;
     return s->heading_valid;

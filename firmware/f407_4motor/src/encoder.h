@@ -22,7 +22,5 @@ int32_t encoder_get_count(uint8_t idx);
 int32_t encoder_get_rpm(uint8_t idx);
 
 /** 清零 */
-void encoder_reset(uint8_t idx);
-void encoder_reset_all(void);
 
 #endif /* ENCODER_H */

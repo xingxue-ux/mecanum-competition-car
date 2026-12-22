@@ -12,7 +12,7 @@ CFLAGS = CPU + [
     "-ffunction-sections", "-fdata-sections", "-fno-common", "-DSTM32F407xx",
     "-Isrc", "-Icmsis/device", "-Icmsis/core",
 ]
-STAGE_DRIVERS = """chassis clock competition config encoder esp_reset imu imu_mount
+STAGE_DRIVERS = """chassis clock competition config encoder esp_reset faultlog imu imu_mount
 inertial k230 log motion motor panel pca9685 profile scanner servo servo_pwm speed_ctrl stepper
 syscalls task_code uart""".split()
 
@@ -33,6 +33,14 @@ if __name__ == "__main__":
                         help="Build the full mission with QR scan bypassed")
     parser.add_argument("--raw-pick", action="store_true",
                         help="Build the raw-area camera alignment and pick trainer")
+    parser.add_argument("--light-test", action="store_true",
+                        help="Build the bring-up image that only drives PC13 and the PE3 ring")
+    parser.add_argument("--imu-probe", action="store_true",
+                        help="Build the parked-chassis IMU stability probe read back over SWD")
+    parser.add_argument("--imu-store", action="store_true",
+                        help="With --imu-probe: persist the re-levelled mount to Flash")
+    parser.add_argument("--imu-break", action="store_true",
+                        help="With --imu-probe: deliberately tilt the stored up by 9 deg")
     args = parser.parse_args()
     full = args.full or args.skip_qr or args.raw_pick
     cflags = list(CFLAGS)
@@ -40,7 +48,15 @@ if __name__ == "__main__":
         cflags.append("-DQR_SCAN_ENABLED=0")
     if args.raw_pick:
         cflags.append("-DRAW_PICK_TRAINING=1")
-    if args.raw_pick:
+    if args.imu_store:
+        cflags.append("-DIMU_PROBE_STORE=1")
+    if args.imu_break:
+        cflags.append("-DIMU_PROBE_BREAK=1")
+    if args.light_test:
+        OUT = Path("build/light_test/f407_4motor")
+    elif args.imu_probe:
+        OUT = Path("build/imu_probe/f407_4motor")
+    elif args.raw_pick:
         OUT = Path("build/raw_pick/f407_4motor")
     elif full:
         OUT = Path("build/full/f407_4motor")
@@ -49,7 +65,16 @@ if __name__ == "__main__":
     obj_dir = OUT.parent / "obj"
     (ROOT / obj_dir).mkdir(exist_ok=True, parents=True)
     objects = []
-    if full:
+    if args.light_test:
+        sources = [ROOT / "src" / "clock.c", ROOT / "src" / "panel.c",
+                   ROOT / "lighttest" / "main.c"]
+    elif args.imu_probe:
+        sources = [ROOT / "src" / name for name in
+                   ("clock.c", "uart.c", "log.c", "config.c", "imu.c",
+                    "inertial.c", "imu_mount.c", "panel.c", "profile.c",
+                    "syscalls.c")]
+        sources.append(ROOT / "imuprobe" / "main.c")
+    elif full:
         sources = sorted((ROOT / "src").glob("*.c"))
     else:
         sources = [ROOT / "src" / (name + ".c") for name in STAGE_DRIVERS]
@@ -67,6 +92,8 @@ if __name__ == "__main__":
         "-Wl,-Map=" + str(OUT.with_suffix(".map")), "-lm", "-o", elf)
     for fmt, ext in (("ihex", ".hex"), ("binary", ".bin")):
         run("objcopy", "-O", fmt, elf, OUT.with_suffix(ext))
-    if (ROOT / OUT.with_suffix(".bin")).stat().st_size > 0xE0000:
-        raise SystemExit("Application would overlap the configuration sector at 0x080E0000.")
+    # 0x08020000 (sector 5) belongs to the fault log; 0x080E0000 (sector 11) to
+    # the configuration. Growing past either must fail here, not at run time.
+    if (ROOT / OUT.with_suffix(".bin")).stat().st_size > 0x20000:
+        raise SystemExit("Application would overlap the fault-log sector at 0x08020000.")
     run("size", elf)

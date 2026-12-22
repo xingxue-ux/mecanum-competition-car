@@ -15,6 +15,21 @@ static uint8_t tx_buf[LOG_TX_RING];
 static uint16_t tx_head, tx_tail;
 static uint32_t dropped;
 
+uint8_t g_log_history[LOG_HISTORY_SIZE];
+uint32_t g_log_history_head;
+uint32_t g_log_history_total;
+
+/* Recorded before the TX budget is checked, so a message dropped for lack of
+ * console bandwidth still lands in the history. */
+static void history_append(const char *text, uint32_t len)
+{
+    for (uint32_t i = 0U; i < len; i++) {
+        g_log_history[g_log_history_head] = (uint8_t)text[i];
+        g_log_history_head = (g_log_history_head + 1U) % LOG_HISTORY_SIZE;
+    }
+    g_log_history_total += len;
+}
+
 static uint16_t tx_used(void)
 {
     return (uint16_t)((tx_head + LOG_TX_RING - tx_tail) % LOG_TX_RING);
@@ -25,6 +40,7 @@ void log_raw(const char *text, uint32_t len)
     if (text == NULL || len == 0U) {
         return;
     }
+    history_append(text, len);
     log_poll();
     if (len > LOG_TX_RING - 1U - tx_used()) {
         dropped += len;

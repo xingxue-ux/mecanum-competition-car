@@ -4,6 +4,7 @@
 #include "clock.h"
 #include "config.h"
 #include "encoder.h"
+#include "faultlog.h"
 #include "imu.h"
 #include "k230.h"
 #include "log.h"
@@ -73,6 +74,8 @@ int main(void)
     motion_set_cal(cfg->kx, cfg->ky, cfg->kw);
     stage_serial_init();
     stage_init(millis());
+    /* 上一轮如果是欠压/看门狗复位，在这里留下证据；正常上电不记。 */
+    faultlog_record_reset(millis());
     if (!loaded || cfg->imu_cal.magic != CFG_IMU_MAGIC) {
         log_printf("[BOOT] missing Flash calibration\r\n");
     }

@@ -55,7 +55,6 @@
 /* PWM：TIM3，APB1 定时器时钟 84MHz，目标 20kHz */
 #define PWM_TIMER_CLK_HZ        84000000U
 #define PWM_FREQ_HZ             20000U
-#define PWM_PERIOD              ((PWM_TIMER_CLK_HZ / PWM_FREQ_HZ) - 1U)   /* 4199 */
 
 #define MOTOR_DUTY_MAX          1000        /* 用户占空比：-1000 ~ +1000 */
 #define MOTOR_DEADBAND          20          /* 小于该占空比视为停止 */

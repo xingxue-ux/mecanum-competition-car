@@ -50,22 +50,6 @@ void delay_ms(uint32_t ms)
     }
 }
 
-void delay_us(uint32_t us)
-{
-    if (us == 0U) {
-        return;
-    }
-    uint32_t wait = us * s_cycles_per_us;
-    uint32_t start = DWT->CYCCNT;
-    /* 防御：万一 CYCCNT 不递增（未使能/内核异常），用迭代次数兜底，避免死循环 */
-    uint32_t guard = wait * 2U + 10000U;
-    while ((uint32_t)(DWT->CYCCNT - start) < wait) {
-        if (--guard == 0U) {
-            break;
-        }
-    }
-}
-
 uint32_t clock_sysclk_hz(void) { return s_sysclk_hz; }
 uint32_t clock_apb1_hz(void)   { return s_apb1_hz; }
 uint32_t clock_apb2_hz(void)   { return s_apb2_hz; }

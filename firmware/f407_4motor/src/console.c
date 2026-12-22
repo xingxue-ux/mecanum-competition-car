@@ -22,7 +22,6 @@
 #include "k230.h"
 #include "competition.h"
 #include "console.h"
-#include "route11.h"
 #include "mission.h"
 #include "clock.h"
 
@@ -115,7 +114,6 @@ static void help(char *args)
     echo(" J <1..3> <0..180> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
     echo(" step [info|mark height_0.01mm|limit mA|move pulses [rpm=300]|stop|reset] X42S\r\n");
     echo(" qr [scan|plan] 任务码 | k230 [STOP|YOLO|TRA1..3] 视觉\r\n");
-    echo(" r11 auto | r11 | r11? | r11 stop | S\r\n");
     echo(" ?/h 帮助\r\n> ");
 }
 
@@ -124,7 +122,6 @@ static void status(char *args)
     (void)args;
     int16_t vx = 0, vy = 0, w = 0;
     chassis_get_velocity(&vx, &vy, &w);
-    route11_report(millis());
     log_printf("[底盘] vx=%d vy=%d w=%d\r\n", (int)vx, (int)vy, (int)w);
     int32_t brake_mm = 0, settled_mm = 0;
     bool brake_recorded = false;
@@ -711,7 +708,6 @@ static const command_t *find_command(const char *name)
 static void stop_all(void)
 {
     if (mission_active()) mission_abort("CONSOLE_STOP", millis());
-    route11_abort("STOP", millis());
     teach_stop("STOP");
     stepper_stop();
     nav_stop();
@@ -727,17 +723,13 @@ static void execute(char *line)
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '\0') return;
 
-    if (!strcmp(p, "r11?")) {
-        route11_report(millis());
-        return;
-    }
-    if ((mission_active() || route11_active()) && !strcmp(p, "~X")) {
+    if (mission_active() && !strcmp(p, "~X")) {
         stop_all();
         return;
     }
-    if ((mission_active() || route11_active()) && *p == '~') {
+    if (mission_active() && *p == '~') {
         if (!strcmp(p, "~?")) teach_command(p);
-        else echo("[R11] BUSY\r\n");
+        else echo("[任务] BUSY\r\n");
         return;
     }
     if (*p == '~') {
@@ -767,31 +759,14 @@ static void execute(char *line)
         teach_stop("CONFLICT");
         return;
     }
-    if (!strcmp(name, "r11")) {
-        const char *op = next_token(&p);
-        if (op && !strcmp(op, "stop")) {
-            stop_all();
-        } else if (!op) {
-            route11_report(millis());
-        } else if (!no_more_tokens(&p)) {
-            echo("[R11] REJECTED\r\n");
-        } else if (!strcmp(op,"auto")) {
-            if (!route11_auto(millis(), stationary())) echo("[R11] REJECTED\r\n");
-        } else if (!strcmp(op,"start")) {
-            if (!route11_start(millis(), stationary())) echo("[R11] REJECTED\r\n");
-        } else {
-            echo("[R11] REJECTED\r\n");
-        }
-        return;
-    }
-    if ((mission_active() || route11_active()) && !strcmp(name, "pstop")) {
+    if (mission_active() && !strcmp(name, "pstop")) {
         stop_all();
         return;
     }
-    if ((mission_active() || route11_active()) && strcmp(name,"t") &&
+    if (mission_active() && strcmp(name,"t") &&
         strcmp(name,"pose") &&
         strcmp(name,"?") && strcmp(name,"h")) {
-        echo("[R11] BUSY\r\n");
+        echo("[任务] BUSY\r\n");
         return;
     }
     const command_t *command = find_command(name);
@@ -821,13 +796,11 @@ void console_poll(void)
         const uint32_t drops = uart_rx_drop_count(CONSOLE_UART);
         if (drops != previous_drops) {
             previous_drops = drops;
-            route11_abort("UART", millis());
             line_overflow = true;
         }
         if (byte == '\r' || byte == '\n') {
             echo("\r\n");
             if (line_overflow) {
-                route11_abort("UART", millis());
                 if (teach_active()) teach_stop("UART");
                 if (line_length == 1U && (line_buffer[0] == 'S' || line_buffer[0] == 's')) {
                     line_buffer[1] = '\0';

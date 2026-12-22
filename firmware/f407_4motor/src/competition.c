@@ -8,7 +8,7 @@
 static char code[TASK_LENGTH+1];
 static task_code_t task;
 static bool waiting;
-static uint32_t ticket, started;
+static uint32_t started;
 
 /* ADL615H: 30 s window, triggered by TRIG, no active request. */
 enum { SCAN_TIMEOUT_MS = 30000U };
@@ -53,7 +53,6 @@ bool competition_scan(void)
     code[0]=0;
     waiting=true;
     started=millis();
-    ticket+=started+1;
     /* Drop stale bytes before opening the window. */
     uart_rx_clear(SCAN_UART);
     return true;

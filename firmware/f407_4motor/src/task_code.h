@@ -12,7 +12,6 @@ typedef struct {
 } task_code_t;
 bool task_parse(const char *s, size_t len, task_code_t *out);
 /* STM32 and ESP32 share these functions. Pass complete lines WITHOUT CR/LF. */
-bool scan_request_parse(const char *s, uint32_t *id);
 bool scan_reply_format(char out[34], uint32_t id, const char code[TASK_LENGTH+1]);
 bool scan_reply_parse(const char *line, uint32_t expected_id, task_code_t *out);
 #endif

@@ -10,6 +10,7 @@
 
 #include "competition.h"
 #include "esp_reset.h"
+#include "faultlog.h"
 #include "imu.h"
 #include "k230.h"
 #include "log.h"
@@ -280,6 +281,8 @@ void mission_abort(const char *reason, uint32_t now)
     fault_reason = reason ? reason : "ABORT";
     set_phase(PHASE_FAULT, now);
     log_printf("[MISSION] FAULT %s\r\n", fault_reason);
+    /* 车辆已停、相位已锁存，这里写 Flash 不会打断控制周期。 */
+    faultlog_write(now, (uint32_t)PHASE_FAULT, fault_reason);
 }
 
 static void command_servo(uint8_t index, int16_t angle, uint32_t now)

@@ -42,20 +42,6 @@ static uint16_t crc16(const char *s, size_t n)
     return crc;
 }
 
-bool scan_request_parse(const char *s, uint32_t *id)
-{
-    if (!s || !id || strlen(s)!=14 || memcmp(s,"@SCAN ",6)) return false;
-    uint32_t n=0;
-    for (int i=6; i<14; i++) {
-        char c=s[i];
-        if (c>='0' && c<='9') n = n*16 + (c-'0');
-        else if (c>='A' && c<='F') n = n*16 + (c-'A'+10);
-        else return false;
-    }
-    *id=n;
-    return true;
-}
-
 bool scan_reply_format(char out[34], uint32_t id, const char code[TASK_LENGTH+1])
 {
     if (!task_parse(code,TASK_LENGTH,NULL) || code[TASK_LENGTH]) return false;

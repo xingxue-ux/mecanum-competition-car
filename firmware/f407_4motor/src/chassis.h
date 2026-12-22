@@ -25,17 +25,6 @@ void chassis_set_velocity(int16_t vx, int16_t vy, int16_t w);
 
 void chassis_get_velocity(int16_t *vx, int16_t *vy, int16_t *w);
 
-/** 运行时调整三个轴的符号（各取 +1 或 -1） */
-void chassis_set_axis_signs(int sx, int sy, int sw);
-void chassis_get_axis_signs(int *sx, int *sy, int *sw);
-
 void chassis_stop(void);
-
-void chassis_forward(int16_t speed);
-void chassis_backward(int16_t speed);
-void chassis_strafe_left(int16_t speed);
-void chassis_strafe_right(int16_t speed);
-void chassis_turn_left(int16_t speed);
-void chassis_turn_right(int16_t speed);
 
 #endif /* CHASSIS_H */

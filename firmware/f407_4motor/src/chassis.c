@@ -105,21 +105,6 @@ void chassis_get_velocity(int16_t *vx, int16_t *vy, int16_t *w)
     if (w  != NULL) { *w  = s_w;  }
 }
 
-void chassis_set_axis_signs(int sx, int sy, int sw)
-{
-    s_sx = (sx < 0) ? -1 : +1;
-    s_sy = (sy < 0) ? -1 : +1;
-    s_sw = (sw < 0) ? -1 : +1;
-    chassis_set_velocity(s_vx, s_vy, s_w);
-}
-
-void chassis_get_axis_signs(int *sx, int *sy, int *sw)
-{
-    if (sx != NULL) { *sx = s_sx; }
-    if (sy != NULL) { *sy = s_sy; }
-    if (sw != NULL) { *sw = s_sw; }
-}
-
 void chassis_stop(void)
 {
     s_vx = 0;
@@ -127,10 +112,3 @@ void chassis_stop(void)
     s_w = 0;
     speed_ctrl_stop_all();
 }
-
-void chassis_forward(int16_t speed)      { chassis_set_velocity(speed, 0, 0); }
-void chassis_backward(int16_t speed)     { chassis_set_velocity((int16_t)(-speed), 0, 0); }
-void chassis_strafe_left(int16_t speed)  { chassis_set_velocity(0, speed, 0); }
-void chassis_strafe_right(int16_t speed) { chassis_set_velocity(0, (int16_t)(-speed), 0); }
-void chassis_turn_left(int16_t speed)    { chassis_set_velocity(0, 0, speed); }
-void chassis_turn_right(int16_t speed)   { chassis_set_velocity(0, 0, (int16_t)(-speed)); }

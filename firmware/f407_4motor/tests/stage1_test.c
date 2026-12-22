@@ -241,7 +241,7 @@ int main(void)
     assert(stage_phase() == READ_QR);
     reply("132+231+213+132");
     assert(stage_phase() == QR_READY && competition_get_task(&task));
-    rx[CONSOLE_UART] = "r11 auto\nG f 950\nqr\n";
+    rx[CONSOLE_UART] = "G f 950\nqr\n";
     tick(50000, false);
     assert(strstr(report, "batch=2") && !motion_busy() && stage_phase() == QR_READY);
 

@@ -214,32 +214,3 @@ int32_t encoder_get_rpm(uint8_t idx)
 {
     return (idx < ENCODER_COUNT) ? s_e[idx].rpm : 0;
 }
-
-void encoder_reset(uint8_t idx)
-{
-    if (idx >= ENCODER_COUNT) {
-        return;
-    }
-    s_e[idx].accum = 0;
-    s_e[idx].rpm = 0;
-    g_encoder_count[idx] = 0;
-    g_encoder_rpm[idx] = 0;
-
-    if (s_e[idx].tim != NULL) {
-        s_e[idx].tim->CNT = 0U;
-        s_e[idx].last = 0U;
-    } else {
-        __disable_irq();
-        s_exti_count = 0;
-        s_exti_prev_state = (uint8_t)((((GPIOA->IDR >> 3) & 1U) << 1) | ((GPIOA->IDR >> 2) & 1U));
-        __enable_irq();
-        s_e[idx].last32 = 0;
-    }
-}
-
-void encoder_reset_all(void)
-{
-    for (uint8_t i = 0U; i < ENCODER_COUNT; i++) {
-        encoder_reset(i);
-    }
-}

@@ -122,6 +122,18 @@ static void issue(void)
     }
 }
 
+/* X42S 状态字节的故障位。bit0 使能、bit1 到位、bit6 编码器错误不在此列。 */
+static void log_driver_fault(uint8_t f)
+{
+    if (!(f & 0xbcU)) return;
+    log_printf("[STEP] 驱动器故障 flags=0x%02X%s%s%s%s%s\r\n", f,
+               (f & 0x04U) ? " 堵转" : "",
+               (f & 0x08U) ? " 堵转保护" : "",
+               (f & 0x10U) ? " 过热" : "",
+               (f & 0x20U) ? " 过流" : "",
+               (f & 0x80U) ? " 过压" : "");
+}
+
 /* A stop ACK alone does not establish loss of holding current. Read ENS as well. */
 static void failed_reply(void)
 {
@@ -155,7 +167,12 @@ static void failed_reply(void)
     if (phase == ST_STOP) { schedule(ST_DISABLE, 0); return; }
     if (phase == ST_DISABLE) { schedule(ST_CHECK_OFF, 0); return; }
     if (phase == ST_CHECK_OFF) {
-        if (!fault) fault = "OFF_UNCONFIRMED";
+        if (!fault) {
+            /* 这条以前是静默设置的：日志里只看到一个笼统的 HEIGHT_FAILED，
+             * 完全看不出是读不到驱动器回包。 */
+            fault = "OFF_UNCONFIRMED";
+            log_printf("[STEP] 驱动器未确认停机（ENS 无回包），检查 24V 与 RS485\r\n");
+        }
         schedule(ST_STOP, 400);
         return;
     }
@@ -366,9 +383,25 @@ static void reply(const uint8_t *p)
     case ST_LIMIT: schedule(ST_VERIFY_LIMIT, 0); break;
     case ST_STATUS:
         flags = p[2];
-        if ((flags & 0xbcU) || (running && !(flags & 1U)) ||
-            (camera_move && !running && (flags & 1U))) trip("DRIVER_FAULT_OR_LIMIT");
-        else schedule(ST_CURRENT, 0);
+        /* 只保留两条真实故障判定：
+         *   ① 驱动器报堵转/过热/过流/过压
+         *   ② 固件认为在走，驱动器却说未使能
+         *
+         * 原来还有第三条「camera_move && !running && 已使能」，本意是“空闲时
+         * 驱动器不该使能”。但闭环步进保持力矩时本来就处于使能态，而 ST_CONFIG
+         * 之后会直接跳到 ST_STATUS（running 仍为 false），于是拍照高度动作
+         * 每次都必然被判成故障：flags=0x03 run=0 → DRIVER_FAULT_OR_LIMIT。
+         * 丝杆因此永远得不到运动指令。该前提不成立，故删除。 */
+        if ((flags & 0xbcU) || (running && !(flags & 1U))) {
+            /* 打印是哪一条判定命中：堵转类故障位、使能状态不符、还是拍照
+             * 状态机不一致。以前只有一个笼统的 DRIVER_FAULT_OR_LIMIT。 */
+            log_printf("[STEP] status trip flags=0x%02X run=%u cam=%u "
+                       "limit=%ldmA actual=%umA\r\n", flags,
+                       running ? 1U : 0U, camera_move ? 1U : 0U,
+                       (long)limit_ma, (unsigned)actual_ma);
+            log_driver_fault(flags);
+            trip("DRIVER_FAULT_OR_LIMIT");
+        } else schedule(ST_CURRENT, 0);
         break;
     case ST_CURRENT:
         actual_ma = be16(p+2);
@@ -392,10 +425,13 @@ static void reply(const uint8_t *p)
         /* A separately powered drive can answer late. Only recover the initial
          * missing confirmation, never a fault from an actual move. */
         if (startup_check && fault && !strcmp(fault, "OFF_UNCONFIRMED")) {
-            if (flags & 0xbcU) fault = "DRIVER_FAULT_OR_LIMIT";
+            if (flags & 0xbcU) { log_driver_fault(flags); fault = "DRIVER_FAULT_OR_LIMIT"; }
             else if (!(flags & 1U)) fault = NULL;
         }
-        if ((flags & 0xbcU) && !fault) fault = "DRIVER_FAULT_OR_LIMIT";
+        if ((flags & 0xbcU) && !fault) {
+            log_driver_fault(flags);
+            fault = "DRIVER_FAULT_OR_LIMIT";
+        }
         if (flags & 1U) { failed_reply(); return; }
         startup_check = false;
         energized = false;
@@ -604,14 +640,22 @@ void stepper_stop(void)
 
 void stepper_reset(void)
 {
-    /* 清除锁存故障，并重新走 STOP/DISABLE/CHECK_OFF 流程；不会改变物理高度。 */
-    if (stepper_busy()) return;
+    /* 清除锁存故障并把状态机强行拉回 IDLE；不会改变物理高度。
+     *
+     * 这里不能用 stepper_busy() 当闸门：通信中断时状态机会卡在 ST_DISABLE
+     * 一直等回包，busy 恒为真，复位永远进不来，丝杆就此锁死到断电为止。
+     * 复位只清软件状态，所以强行清是安全的。 */
+    waiting = false;
+    running = false;
+    energized = false;
+    fault = NULL;
+    io_retry_count = 0U;
     camera_move = camera_ready = tracking_height = segment_done = false;
     camera_from_saved = false;
     auto_resume_eligible = false;
     auto_resume_count = 0U;
     reset_requested = true;
-    schedule(ST_STOP, 0);
+    schedule(ST_IDLE, 0);
 }
 
 void stepper_report(void)

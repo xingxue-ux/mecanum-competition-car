@@ -1,7 +1,9 @@
-/* First stage only. The only chassis commands are the three measured moves below. */
+/* First stage: 起跑准备 → 完整路线一（21 段 + 扫码让位/回线）→ 读码。 */
 #include "stage.h"
 #include "competition.h"
+#include "encoder.h"
 #include "esp_reset.h"
+#include "faultlog.h"
 #include "imu.h"
 #include "k230.h"
 #include "log.h"
@@ -14,14 +16,52 @@
 enum {
     SERVO_MS = 800, DEBOUNCE_MS = 30, RELEASE_MS = 1000, STABLE_MS = 260,
     START_MS = 5000, CAMERA_MS = 15000, ZONE_MS = 10000,
-    MOVE_MS = 20000, SETTLE_MS = 200, RESET_MS = 120, REBOOT_MS = 1200
+    MOVE_MS = 20000, SETTLE_MS = 200, RESET_MS = 120, REBOOT_MS = 1200,
+    /* 扫码窗有 30 秒，期间车身任何一次轻微抖动都不该作废整场。
+     * 连续不静止超过这段时间才判 MOVED_WHILE_PARKED。 */
+    PARK_GRACE_MS = 1000,
+    /* 停车瞬间车身还在晃，陀螺会有尖峰。原来只等 200 ms 就按瞬时值判
+     * ROTATING，刹车动作本身就会把它触发掉。给一段宽限期，持续在转才判死。 */
+    ROTATE_GRACE_MS = 1000
 };
 
-static const struct {
-    int x, y, tolerance;
-} path[] = {
-    {0, 150, 15}, {-1040, 0, 50}, {0, 100, 15}
+/* 路线一（启停区 1 列）的完整 21 段，取自 mission.c 的 route[] zone-1 列，
+ * 外加扫码让位/回线两段。转弯段必须单独表示：stage1 原来的 path[] 只能平移，
+ * 而完整路线里有 5 个转弯。 */
+typedef enum { LEG_X, LEG_Y, LEG_TURN } leg_kind_t;
+typedef struct {
+    uint8_t kind;
+    int16_t amount;      /* LEG_X/LEG_Y: mm，正值＝前进/左移；LEG_TURN: 度 */
+    int16_t tolerance;   /* mm，仅平移段使用 */
+} leg_t;
+
+static const leg_t route[] = {
+    {LEG_Y,    150, 15},   /*  1 left 150        route[0] */
+    {LEG_X,  -1040, 50},   /*  2 back 1040       route[1] */
+    {LEG_Y,    100, 15},   /*  3 扫码让位 100     */
+    {LEG_Y,   -100, 15},   /*  4 回线 -100        */
+    {LEG_X,    920, 50},   /*  5 forward 920     route[2] */
+    {LEG_Y,    850, 15},   /*  6 left 850        route[3] */
+    {LEG_TURN,  90,  0},   /*  7 turn left 90    route[4] */
+    {LEG_TURN,-180,  0},   /*  8 turn right 180  route[5] */
+    {LEG_Y,  -1680, 50},   /*  9 right 1680      route[6] */
+    {LEG_X,   -850, 50},   /* 10 back 850        route[7] */
+    {LEG_Y,    850, 15},   /* 11 left 850        route[8] */
+    {LEG_TURN, -90,  0},   /* 12 turn right 90   route[9] */
+    {LEG_X,   -890, 50},   /* 13 back 890        route[10] */
+    {LEG_Y,    850, 15},   /* 14 left 850        route[11] */
+    {LEG_TURN, -90,  0},   /* 15 turn right 90   route[12] */
+    {LEG_TURN, 180,  0},   /* 16 turn left 180   route[13] */
+    {LEG_Y,  -1740, 50},   /* 17 right 1740      route[14] */
+    {LEG_X,   -850, 50},   /* 18 back 850        route[15] */
+    {LEG_Y,    850, 15},   /* 19 left 850        route[16] */
+    {LEG_TURN, -90,  0},   /* 20 turn right 90   route[17] */
+    {LEG_TURN,  90,  0},   /* 21 turn left 90    route[18] */
+    {LEG_X,   1950, 50},   /* 22 forward 1950    route[19] */
+    {LEG_Y,   1040, 50},   /* 23 left 1040       route[20] */
 };
+/* 走完第 3 段就开扫码窗；扫到码后从第 4 段（回线）继续跑完。 */
+enum { SCAN_LEG = 3, TURN_TOL_MDEG = 3000 };
 
 typedef struct {
     stage_phase_t phase;
@@ -29,9 +69,15 @@ typedef struct {
     unsigned leg, zone;
     bool raw, down, armed, released_once;
     const char *reason;
+    int16_t heading;         /* 规划航向，度；转弯段累加 */
+    bool scanned;            /* 任务码已拿到，后面只剩走完路线 */
 } stage_state_t;
 
 static stage_state_t state;
+/* 起跑准备阶段允许自动重试一次丝杆：一次 RS485 抖动不该让整场比赛作废。 */
+static uint8_t prepare_retries;
+/* 判定“该停却在动”时，记录连续不静止的起点。 */
+static uint32_t park_violation_since;
 
 stage_phase_t stage_phase(void) { return state.phase; }
 
@@ -42,11 +88,22 @@ bool stage_light(void)
            state.phase == READ_ZONE;
 }
 
+/* stable() 不成立时给出具体原因，避免日志里只剩一个笼统的 START_NOT_READY。 */
+static const char *stable_blocker(bool stationary)
+{
+    if (!stationary) return "STILL";
+    if (motion_busy()) return "MOTION";
+    if (!imu_ok()) return "IMU";
+    if (!speed_ctrl_is_enabled()) return "LOOP";
+    if (!stepper_camera_ready()) return "STEPPER";
+    if (imu_data()->quiet_ms < STABLE_MS) return "QUIET";
+    if (abs(imu_rate_d10()) > 10) return "RATE";
+    return NULL;
+}
+
 static bool stable(bool stationary)
 {
-    return stationary && !motion_busy() && imu_ok() && speed_ctrl_is_enabled() &&
-           stepper_camera_ready() && imu_data()->quiet_ms >= STABLE_MS &&
-           abs(imu_rate_d10()) <= 10;
+    return stable_blocker(stationary) == NULL;
 }
 
 bool stage_ready(bool stationary)
@@ -98,6 +155,9 @@ static void stop_with(stage_phase_t phase, const char *reason, uint32_t now)
     if (phase != QR_READY) competition_cancel();
     state.reason = reason;
     enter(phase, now);
+    /* enter() 已经往日志里写了最后一条 #MISSION 记录，所以快照要放在它后面。
+     * 这里必然处于终态且车辆已停，允许阻塞约 50 ms 写 Flash。 */
+    faultlog_write(now, (uint32_t)phase, reason);
 }
 
 void stage_stop(uint32_t now)
@@ -146,7 +206,16 @@ static void button_poll(uint32_t now, bool pressed, bool stationary)
 static void drive_next(uint32_t now)
 {
     const unsigned i = state.leg++;
-    motion_route_move_at(path[i].x, path[i].y, 0);
+    if (route[i].kind == LEG_TURN) {
+        state.heading = (int16_t)(state.heading + route[i].amount);
+        while (state.heading > 359) state.heading -= 360;
+        while (state.heading < -359) state.heading += 360;
+        motion_route_turn_to(state.heading);
+    } else {
+        motion_route_move_at(route[i].kind == LEG_X ? route[i].amount : 0,
+                             route[i].kind == LEG_Y ? route[i].amount : 0,
+                             state.heading);
+    }
     if (!motion_busy()) {
         stop_with(FAILED, "MOVE_REJECTED", now);
         return;
@@ -161,15 +230,33 @@ static void check_move(uint32_t now, bool stationary)
         return;
     }
     if (motion_busy()) return;
-    int32_t distance;
-    bool recorded;
-    motion_get_brake_record(NULL, &distance, &recorded);
     const unsigned i = state.leg - 1;
-    const int target = abs(path[i].x) + abs(path[i].y);
-    if (g_motion_move_stalled || !recorded || distance < target - path[i].tolerance ||
-        distance > target + path[i].tolerance) {
-        stop_with(FAILED, g_motion_move_stalled ? "STALL" : "DISTANCE", now);
-    } else if (stationary && abs(imu_rate_d10()) <= 10) {
+    if (route[i].kind == LEG_TURN) {
+        int32_t err = 0;
+        uint32_t fine = 0;
+        bool settled = false;
+        motion_get_turn_record(&err, &fine, &settled);
+        if (!settled || abs(err) > TURN_TOL_MDEG) {
+            log_printf("[TURN] #%u 目标=%d度 误差=%ldmdeg settled=%u\r\n",
+                       i + 1U, state.heading, (long)err, settled ? 1U : 0U);
+            stop_with(FAILED, "TURN_ERROR", now);
+            return;
+        }
+        log_printf("[TURN] #%u 目标=%d度 误差=%ldmdeg OK\r\n",
+                   i + 1U, state.heading, (long)err);
+    } else {
+        int32_t distance;
+        bool recorded;
+        motion_get_brake_record(NULL, &distance, &recorded);
+        const int target = abs(route[i].amount);
+        if (g_motion_move_stalled || !recorded ||
+            distance < target - route[i].tolerance ||
+            distance > target + route[i].tolerance) {
+            stop_with(FAILED, g_motion_move_stalled ? "STALL" : "DISTANCE", now);
+            return;
+        }
+    }
+    if (stationary && abs(imu_rate_d10()) <= 10) {
         enter(SETTLE, now);
     }
 }
@@ -194,13 +281,29 @@ void stage_poll(uint32_t now, bool pressed, bool stationary)
             stop_with(FAILED, "DRIVE_NOT_READY", now);
             return;
         }
-        if (abs(imu_yaw_cd()) > 550) {
+        /* 与规划航向比较，而不是"必须接近 0"：路线一里有 5 个 90°/180° 转弯，
+         * 用绝对值判会把第一个转弯直接判死。 */
+        if (abs(imu_yaw_cd() - (int32_t)state.heading * 100) > 550) {
+            log_printf("[HEAD] 规划=%d度 实测=%ld 偏差=%ld\r\n", state.heading,
+                       (long)imu_yaw_cd(),
+                       (long)(imu_yaw_cd() - (int32_t)state.heading * 100));
             stop_with(FAILED, "HEADING", now);
             return;
         }
         if (state.phase != DRIVE && (!stationary || motion_busy())) {
-            stop_with(FAILED, "MOVED_WHILE_PARKED", now);
-            return;
+            if (park_violation_since == 0U) park_violation_since = now;
+            if (now - park_violation_since >= PARK_GRACE_MS) {
+                log_printf("[PARK] 连续 %lums 不静止 still=%u motion=%u "
+                           "rpm=%ld/%ld/%ld/%ld\r\n",
+                           (unsigned long)(now - park_violation_since),
+                           stationary ? 1U : 0U, motion_busy() ? 1U : 0U,
+                           (long)encoder_get_rpm(0), (long)encoder_get_rpm(1),
+                           (long)encoder_get_rpm(2), (long)encoder_get_rpm(3));
+                stop_with(FAILED, "MOVED_WHILE_PARKED", now);
+                return;
+            }
+        } else {
+            park_violation_since = 0U;
         }
     }
 
@@ -228,9 +331,18 @@ void stage_poll(uint32_t now, bool pressed, bool stationary)
     case OPEN_GIMBAL:
         if (age < SERVO_MS) return;
         if (!stepper_prepare_camera()) {
+            stepper_report();
+            if (prepare_retries == 0U) {
+                ++prepare_retries;
+                log_printf("[STEP] 丝杆准备失败，复位后重试一次\r\n");
+                stepper_reset();
+                state.since = now;      /* 重新计时，再给一个 SERVO_MS */
+                return;
+            }
             stop_with(FAILED, "HEIGHT_FAILED", now);
             return;
         }
+        prepare_retries = 0U;
         enter(SET_HEIGHT, now);
         break;
     case SET_HEIGHT:
@@ -251,6 +363,24 @@ void stage_poll(uint32_t now, bool pressed, bool stationary)
         if (age >= SERVO_MS) enter(WAIT_RELEASE, now);
         break;
     case WAIT_RELEASE:
+        /* 起跑闸门不成立时每秒打一行，把 stable() 的每一项摊开。
+         * 只有 START_NOT_READY 一个结论不足以定位，实测就是因为重力漏进
+         * 水平轴导致 quiet 永远起不来。 */
+        {
+            static uint32_t last_why;
+            if (now - last_why >= 1000U) {
+                last_why = now;
+                log_printf("[WAIT] still=%u imu=%u head=%u quiet=%u rate=%ld "
+                           "step=%u loop=%u rel=%u raw=%u why=%s\r\n",
+                           stationary ? 1U : 0U, imu_ok() ? 1U : 0U,
+                           imu_data()->heading_valid ? 1U : 0U,
+                           (unsigned)imu_data()->quiet_ms, (long)imu_rate_d10(),
+                           stepper_camera_ready() ? 1U : 0U,
+                           speed_ctrl_is_enabled() ? 1U : 0U,
+                           state.released_once ? 1U : 0U, state.raw ? 1U : 0U,
+                           stable_blocker(stationary) ? stable_blocker(stationary) : "ready");
+            }
+        }
         if (stepper_busy()) return;
         if (!stepper_camera_ready()) {
             stop_with(FAILED, "HEIGHT_FAILED", now);
@@ -290,6 +420,10 @@ void stage_poll(uint32_t now, bool pressed, bool stationary)
         } else if (state.zone != 1) {
             stop_with(FAILED, "ZONE_UNKNOWN", now);
         } else if (!stable(stationary) || state.raw) {
+            const char *why = stable_blocker(stationary);
+            log_printf("[ZONE] 判区完成但起跑条件不满足 why=%s raw=%u quiet=%u rate=%ld\r\n",
+                       why ? why : "RAW", state.raw ? 1U : 0U,
+                       (unsigned)imu_data()->quiet_ms, (long)imu_rate_d10());
             stop_with(FAILED, "START_NOT_READY", now);
         } else {
             motion_reset_pose();
@@ -302,18 +436,28 @@ void stage_poll(uint32_t now, bool pressed, bool stationary)
     case SETTLE:
         if (age < SETTLE_MS || state.raw) return;
         if (abs(imu_rate_d10()) > 10) {
-            stop_with(FAILED, "ROTATING", now);
-        } else if (state.leg < sizeof path / sizeof path[0]) {
+            if (age >= ROTATE_GRACE_MS) {
+                log_printf("[SETTLE] 停稳 %lums 后仍在转 rate=%ld\r\n",
+                           (unsigned long)age, (long)imu_rate_d10());
+                stop_with(FAILED, "ROTATING", now);
+            }
+        } else if (state.leg == SCAN_LEG && !state.scanned) {
+            begin_scan(now);
+        } else if (state.leg < sizeof route / sizeof route[0]) {
             drive_next(now);
         } else {
-            begin_scan(now);
+            stop_with(QR_READY, "ROUTE_DONE", now);
         }
         break;
     case READ_QR: {
         if (competition_scan_pending()) return;
         task_code_t task;
         if (competition_get_task(&task)) {
-            stop_with(QR_READY, "QR_OK", now);
+            /* 扫到码不再结束：回线后继续跑完路线一剩下的段。 */
+            state.scanned = true;
+            log_printf("[QR] 任务码已确认，继续路线（下一段 #%u/%u）\r\n",
+                       state.leg + 1U, (unsigned)(sizeof route / sizeof route[0]));
+            drive_next(now);
         } else {
             ++state.resets;
             esp_reset_assert();

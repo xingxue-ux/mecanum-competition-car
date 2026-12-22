@@ -28,40 +28,6 @@ int _write(int fd, char *ptr, int len)
     return len;
 }
 
-/* ---- 其余系统调用桩：避免 libnosys 的 "not implemented" 链接告警 -------- */
-int _close(int fd) { (void)fd; return -1; }
-
-int _fstat(int fd, struct stat *st)
-{
-    (void)fd;
-    if (st != NULL) {
-        st->st_mode = S_IFCHR;
-    }
-    return 0;
-}
-
-int _isatty(int fd) { (void)fd; return 1; }
-
-off_t _lseek(int fd, off_t offset, int whence)
-{
-    (void)fd; (void)offset; (void)whence;
-    return 0;
-}
-
-int _read(int fd, char *ptr, int len)
-{
-    (void)fd; (void)ptr; (void)len;
-    return 0;
-}
-
-int _getpid(void) { return 1; }
-
-int _kill(int pid, int sig)
-{
-    (void)pid; (void)sig;
-    return -1;
-}
-
 /* 链接脚本提供的符号：堆起始 end，栈顶 _estack */
 extern char end;
 extern char _estack;

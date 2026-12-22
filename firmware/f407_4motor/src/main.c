@@ -19,10 +19,10 @@
 #include "servo.h"
 #include "k230.h"
 #include "teach.h"
-#include "route11.h"
 #include "mission.h"
 #include "panel.h"
 #include "scanner.h"
+#include "faultlog.h"
 
 /* RAM debug mailbox for bench servo checks when no console UART is attached.
  * Write index, angle and a new request number through SWD. The request is
@@ -160,6 +160,8 @@ int main(void)
     log_printf("[启动] 电机已停止\r\n");
     /* 复位任务状态机。此时只初始化夹爪和载物台，云台与丝杆等待 PE2。 */
     mission_init(millis());
+    /* 上一轮如果是欠压/看门狗复位，在这里留下证据；正常上电不记。 */
+    faultlog_record_reset(millis());
 
     bool autorun_active = false;
     if (!FIELD_TEST_BOOT && config->auto_run && config->path_len > 0U) {
@@ -199,10 +201,6 @@ int main(void)
         const bool pressed = (GPIOE->IDR & GPIO_IDR_ID2) == 0U;
         /* PE2 是所有正式任务和训练流程的唯一启动入口。 */
         mission_button_poll(now, pressed, stationary);
-        /* 旧 route11 任务仍保留兼容；完整比赛/训练主要由 mission_* 驱动。 */
-        if (route11_active()) {
-            route11_poll(now, stationary);
-        }
         const uint32_t elapsed = now - last_speed;
         if (now - last_brake_check >= 10U || elapsed >= SPEED_PERIOD_MS) {
             last_brake_check = now;
@@ -219,7 +217,6 @@ int main(void)
                 !nav_busy() && !teach_active() && all_stopped();
             /* 50 ms 控制周期推进路线、视觉、丝杆和舵机服务状态机。 */
             mission_poll(millis(), stationary_after_update);
-            if (route11_active()) route11_poll(millis(), stationary_after_update);
 
             /* 姿态跟踪失效后，只允许在无动作、四轮静止时从 Flash 重新找平。
              * 车在移动时绝不重标 IMU，否则会把运动加速度当成重力。 */
@@ -234,7 +231,7 @@ int main(void)
             }
         }
 
-        if (autorun_active && config->loop_run && !nav_busy() && !route11_active() &&
+        if (autorun_active && config->loop_run && !nav_busy() &&
             nav_path_len() > 0U && nav_path_completed() == nav_path_len()) {
             static uint32_t idle_since;
             if (idle_since == 0U) {
@@ -245,9 +242,9 @@ int main(void)
             }
         }
         /* 灯环亮表示任务正在运行；故障时 LED 快闪，空闲就绪时慢闪/常亮。 */
-        const bool active = mission_active() || route11_active();
-        ring_poll(mission_camera_light() || route11_camera_light());
-        const bool fault = mission_faulted() || route11_faulted() ||
+        const bool active = mission_active();
+        ring_poll(mission_camera_light());
+        const bool fault = mission_faulted() ||
                            (!active && now > 4000U &&
                            (!imu_ok() || !stepper_ready()));
         led_poll(!active && mission_button_ready(stationary), fault);

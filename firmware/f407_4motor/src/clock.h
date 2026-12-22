@@ -16,9 +16,6 @@ uint32_t millis(void);
 /** 毫秒级忙等延时。 */
 void delay_ms(uint32_t ms);
 
-/** 微秒级延时（基于 DWT CYCCNT，仅用于短延时，例如 RS485 DE 切换）。 */
-void delay_us(uint32_t us);
-
 uint32_t clock_sysclk_hz(void);
 uint32_t clock_apb1_hz(void);
 uint32_t clock_apb2_hz(void);

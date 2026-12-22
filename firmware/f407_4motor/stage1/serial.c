@@ -22,14 +22,12 @@ void stage_serial_init(void)
 static void receive_line(void)
 {
     if (!strcmp(line, "S") || !strcmp(line, "s") || !strcmp(line, "~X") ||
-        !strcmp(line, "pstop") || !strcmp(line, "r11 stop")) {
+        !strcmp(line, "pstop")) {
         stage_stop(millis());
-    } else if (!strncmp(line, "@QR ", 4) && stage_phase() == READ_QR) {
-        competition_receive(line);
     } else if (!strcmp(line, "qr")) {
         competition_report();
     } else if (!strcmp(line, "mission") || !strcmp(line, "mis") ||
-               !strcmp(line, "t") || !strcmp(line, "r11?")) {
+               !strcmp(line, "t")) {
         stage_report(millis());
     }
 }
